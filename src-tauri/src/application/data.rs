@@ -3307,6 +3307,49 @@ mod tests {
     }
 
     #[test]
+    fn linked_loot_rescan_recovers_a_partial_guild_roll_list_without_duplicates() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::open(directory.path().join("loot.db")).unwrap();
+        database.migrate().unwrap();
+        let log = directory.path().join("eqlog_Valryte_P1999Green.txt");
+        let raw = "[Mon Dec 07 18:25:16 2026] Logan tells the guild, 'Bracelet of Exertion, Honeyed Nectar 333, Virulent Poison 222'";
+        std::fs::write(&log, format!("{raw}\r\n")).unwrap();
+        let connection = database.connect().unwrap();
+        connection
+            .execute(
+                "INSERT INTO app_settings(key,value) VALUES('active_log_path',?),('active_character','Valryte')",
+                [log.display().to_string()],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO linked_loot_items(happened_at,channel,speaker_name,item_name,raw_line,source_file,source_offset,link_index)
+                 VALUES('2026-12-07 18:25:16','guild','Logan','Virulent Poison',?,?,0,0)",
+                params![raw, log.display().to_string()],
+            )
+            .unwrap();
+        drop(connection);
+
+        let first = mutate(&database, "linked.rescan", &json!({})).unwrap();
+        let second = mutate(&database, "linked.rescan", &json!({})).unwrap();
+        assert_eq!(first["found"], 3);
+        assert_eq!(second["inserted"], 0);
+        let connection = database.connect().unwrap();
+        let mut query = connection
+            .prepare("SELECT item_name FROM linked_loot_items ORDER BY link_index")
+            .unwrap();
+        let names = query
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            names,
+            ["Bracelet of Exertion", "Honeyed Nectar", "Virulent Poison"]
+        );
+    }
+
+    #[test]
     fn linked_loot_rescan_corrects_a_previous_short_suffix_match() {
         let directory = tempfile::tempdir().unwrap();
         let database = Database::open(directory.path().join("loot.db")).unwrap();

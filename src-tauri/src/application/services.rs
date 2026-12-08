@@ -9,6 +9,7 @@ use semver::Version;
 use serde_json::{json, Value};
 use std::{
     fs,
+    io::Read,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -20,7 +21,7 @@ use std::{
 use tauri::Emitter;
 use tiny_http::{Header, Method, Response, Server};
 
-use super::{data, model_pack};
+use super::{data, model_pack, spawn_timers};
 use crate::infrastructure::database::Database;
 
 const LATEST_RELEASE_API: &str =
@@ -619,15 +620,21 @@ pub fn start_web(database_path: PathBuf) {
                 );
             }
             for request in server.incoming_requests() {
-                if request
-                    .url()
-                    .split('?')
-                    .next()
-                    .is_some_and(|path| path.starts_with("/model-assets/"))
-                {
-                    let asset_database = db.clone();
-                    thread::spawn(move || respond_model_asset(&asset_database, request));
-                    continue;
+                match web_route(request.url()) {
+                    WebRoute::ModelAsset => {
+                        let asset_database = db.clone();
+                        thread::spawn(move || respond_model_asset(&asset_database, request));
+                        continue;
+                    }
+                    WebRoute::SpawnTimers => {
+                        respond_spawn_timers(&db, request);
+                        continue;
+                    }
+                    WebRoute::BotActivities => {
+                        respond_bot_activity(&db, request);
+                        continue;
+                    }
+                    WebRoute::Dashboard => {}
                 }
                 let body = data::snapshot(&db)
                     .map(render_dashboard)
@@ -640,6 +647,93 @@ pub fn start_web(database_path: PathBuf) {
             }
         }
     });
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum WebRoute {
+    Dashboard,
+    BotActivities,
+    ModelAsset,
+    SpawnTimers,
+}
+
+fn web_route(url: &str) -> WebRoute {
+    match url.split('?').next().unwrap_or("/") {
+        path if path.starts_with("/model-assets/") => WebRoute::ModelAsset,
+        "/api/v1/bot-activities" => WebRoute::BotActivities,
+        "/api/v1/spawn-timers" => WebRoute::SpawnTimers,
+        _ => WebRoute::Dashboard,
+    }
+}
+
+fn respond_bot_activity(database: &Database, mut request: tiny_http::Request) {
+    if request.method() != &Method::Post {
+        let _ = request.respond(Response::empty(405));
+        return;
+    }
+    let mut bytes = Vec::new();
+    let read_result = request
+        .as_reader()
+        .take(16 * 1024 + 1)
+        .read_to_end(&mut bytes);
+    let result = read_result
+        .map_err(|error| error.to_string())
+        .and_then(|_| {
+            if bytes.len() > 16 * 1024 {
+                return Err("The request is too large.".into());
+            }
+            serde_json::from_slice::<spawn_timers::BotTimerActivity>(&bytes)
+                .map_err(|error| error.to_string())
+        })
+        .and_then(|activity| {
+            let raw_json = serde_json::to_string(&activity).map_err(|error| error.to_string())?;
+            spawn_timers::record_bot_activity(database, &activity, &raw_json)
+        });
+    let (status, body) = match result {
+        Ok(value) => (200, serde_json::to_string(&value).unwrap_or_default()),
+        Err(error) => (
+            400,
+            serde_json::to_string(&json!({ "error": error })).unwrap_or_default(),
+        ),
+    };
+    let mut response = Response::from_string(body).with_status_code(status);
+    if let Ok(header) = Header::from_bytes("Content-Type", "application/json; charset=utf-8") {
+        response = response.with_header(header);
+    }
+    let _ = request.respond(response);
+}
+
+fn respond_spawn_timers(database: &Database, request: tiny_http::Request) {
+    if request.method() != &Method::Get && request.method() != &Method::Head {
+        let _ = request.respond(Response::empty(405));
+        return;
+    }
+
+    let (status, body) = match spawn_timers::snapshot(database) {
+        Ok(snapshot) => (
+            200,
+            serde_json::to_string(&snapshot).unwrap_or_else(|error| {
+                serde_json::to_string(&json!({ "error": error.to_string() })).unwrap_or_default()
+            }),
+        ),
+        Err(error) => (
+            500,
+            serde_json::to_string(&json!({ "error": error })).unwrap_or_default(),
+        ),
+    };
+    let bytes = if request.method() == &Method::Head {
+        Vec::new()
+    } else {
+        body.into_bytes()
+    };
+    let mut response = Response::from_data(bytes).with_status_code(status);
+    if let Ok(header) = Header::from_bytes("Content-Type", "application/json; charset=utf-8") {
+        response = response.with_header(header);
+    }
+    if let Ok(header) = Header::from_bytes("Cache-Control", "no-store") {
+        response = response.with_header(header);
+    }
+    let _ = request.respond(response);
 }
 
 fn respond_model_asset(database: &Database, request: tiny_http::Request) {
@@ -836,7 +930,7 @@ fn sql(e: rusqlite::Error) -> String {
 mod tests {
     use super::{
         asset_response_body, auction_bytes, backup, output_directory, preferred_release_asset,
-        prune_older_database_backups, restore, version_is_newer, write_social,
+        prune_older_database_backups, restore, version_is_newer, web_route, write_social, WebRoute,
     };
     use crate::infrastructure::database::Database;
     use serde_json::json;
@@ -850,6 +944,18 @@ mod tests {
             asset_response_body(&Method::Get, vec![1, 2, 3]),
             vec![1, 2, 3]
         );
+    }
+
+    #[test]
+    fn local_web_routes_expose_versioned_timer_json_without_changing_dashboard_routes() {
+        assert_eq!(web_route("/api/v1/spawn-timers"), WebRoute::SpawnTimers);
+        assert_eq!(web_route("/api/v1/bot-activities"), WebRoute::BotActivities);
+        assert_eq!(
+            web_route("/api/v1/spawn-timers?cache=off"),
+            WebRoute::SpawnTimers
+        );
+        assert_eq!(web_route("/model-assets/hum.glb"), WebRoute::ModelAsset);
+        assert_eq!(web_route("/"), WebRoute::Dashboard);
     }
 
     #[test]

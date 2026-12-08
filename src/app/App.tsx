@@ -17,7 +17,7 @@ import {SpellHover} from "./SpellHover";
 import {SpellCatalogPanel} from "./SpellCatalogPanel";
 import {SpellCatalogBrowser} from "./SpellCatalogBrowser";
 import {Release35} from "./Release35";
-import {buildSplitPayoutSummary,discordPlayerPotentialPayoutSummary,discordPotentialPayoutBriefSummary,discordPotentialPayoutSummary,discordSoldItemsSummary,groupSplitPeople,type ContributionStatus,type PersonPayoutSummary} from "./splits/model";
+import {buildSplitPayoutSummary,discordPlayerPotentialPayoutSummary,discordPotentialPayoutBriefSummary,discordPotentialPayoutSummary,discordSoldItemsSummary,filterPotentialPayoutSummary,groupSplitPeople,type ContributionStatus,type PersonPayoutSummary} from "./splits/model";
 import {SaleReconciliation} from "./splits/SoldListReconciler";
 import {SoldItemsFullDetailExport} from "./splits/SoldItemsFullDetailExport";
 import {HistoryAnalytics} from "./history/HistoryCharts";
@@ -51,7 +51,7 @@ import {mergePageSnapshot,pageSnapshotKey,type PageRefreshMode} from "./liveRefr
 const pageFromHash=():FeatureKey=>{const key=location.hash.replace(/^#\/?/,"") as FeatureKey;return FEATURES.some(f=>f.key===key)?key:"live"};
 const openExternal=(url?:string)=>url?openUrl(url):Promise.resolve();
 const itemHoverIdentity=(row:{itemName:string;itemId?:number;valuePp?:number;questUses?:QuestUsage[]})=>/^spell:\s*/i.test(row.itemName)?undefined:{itemName:row.itemName,itemId:row.itemId,valuePp:row.valuePp,questUses:row.questUses};
-const questItemName=(row:{itemName:string;questUses?:QuestUsage[]})=><QuestItemLabel questUses={row.questUses}><SpellHover value={row.itemName}/></QuestItemLabel>;
+const questItemName=(row:{questUses?:QuestUsage[]},content:ReactNode)=><QuestItemLabel questUses={row.questUses}>{content}</QuestItemLabel>;
 const marketWindow=(value?:number,basis="30-day WTS")=>value&&value>0?basis:"—";
 const empty:AppSnapshot={settings:{},members:[],loot:[],splits:[],tracked:[],linkedLoot:[],history:[],items:[],inventory:[],questCatalog:[],researchCatalog:[],spells:[],characterProfiles:[],wts:[],aliases:[],mobs:[],logs:[],imports:[],merchant:[],deathReports:[],damageEncounters:[],damageEncounterCount:0,damageDistinctMobCount:0,damageAttackTypes:[],compound:{projects:[],templates:[],activeId:null}};
 
@@ -254,10 +254,13 @@ function SplitsV3({data,run}:{data:AppSnapshot;run:Runner}){
  const[selected,setSelected]=useState<Set<string|number>>(new Set());
  const[pendingSelected,setPendingSelected]=useState<Set<string|number>>(new Set());
  const[potentialCopyStatus,setPotentialCopyStatus]=useState("");
+ const[hiddenPotentialPlayers,setHiddenPotentialPlayers]=useState<Set<string>>(new Set());
  const[soldCopyStatus,setSoldCopyStatus]=useState("");
  const[payoutExport,setPayoutExport]=useState<"held"|"pending"|"paid"|"all"|null>(null);
  const payout=buildSplitPayoutSummary(data.splits,data.history,data.aliases);
- const potentialIncome=payout.people.filter(person=>person.heldItems>0).sort((a,b)=>b.heldSharePp-a.heldSharePp||a.name.localeCompare(b.name));
+ const allPotentialIncome=payout.people.filter(person=>person.heldItems>0).sort((a,b)=>b.heldSharePp-a.heldSharePp||a.name.localeCompare(b.name));
+ const potentialIncome=allPotentialIncome.filter(person=>!hiddenPotentialPlayers.has(person.name.toLowerCase()));
+ const filteredPotentialPayout=filterPotentialPayoutSummary(payout,potentialIncome.map(person=>person.name));
  const pending=data.history.filter(row=>row.disposition==="sold"&&row.payoutStatus!=="completed");
  const completed=data.history.filter(row=>row.disposition==="consumed"||(row.disposition==="sold"&&row.payoutStatus==="completed"));
  const payoutExportConfig=payoutExport==="held"?{splits:data.splits,history:[] as History[],title:"Held split loot"}:payoutExport==="pending"?{splits:[] as Split[],history:pending,title:"Pending split payouts"}:payoutExport==="paid"?{splits:[] as Split[],history:completed,title:"Completed split payouts"}:payoutExport==="all"?{splits:data.splits,history:data.history,title:"All split phases"}:null;
@@ -307,7 +310,11 @@ function SplitsV3({data,run}:{data:AppSnapshot;run:Runner}){
    <button className={tab==="summary"?"active summary":""} onClick={()=>setTab("summary")}><span><strong>Payout summary</strong><small>Audit people and items</small></span></button>
   </section>
   {tab==="held"&&<>
-   <Card title="Potential income by player" sub="Estimated share of unsold loot after aliases are consolidated. Actual payouts may change when items sell." actions={<><span className="copy-status" role="status">{potentialCopyStatus}</span><button className="summary-copy-action" disabled={!potentialIncome.length} onClick={()=>copyPotentialPayouts(discordPotentialPayoutBriefSummary(payout),"Brief summary copied")}>Copy brief</button><button className="summary-copy-action" disabled={!potentialIncome.length} onClick={()=>copyPotentialPayouts(discordPotentialPayoutSummary(payout),"Detailed summary copied")}>Copy detailed</button><IconButton icon="download" label="Open held-loot compact or full-detail Discord messages" disabled={!data.splits.length} onClick={()=>setPayoutExport("held")}/></>}>
+   <Card title="Potential income by player" sub="Estimated share of unsold loot after aliases are consolidated. Actual payouts may change when items sell." actions={<><span className="copy-status" role="status">{potentialCopyStatus}</span><button className="summary-copy-action" disabled={!potentialIncome.length} onClick={()=>copyPotentialPayouts(discordPotentialPayoutBriefSummary(filteredPotentialPayout),"Brief summary copied")}>Copy brief</button><button className="summary-copy-action" disabled={!potentialIncome.length} onClick={()=>copyPotentialPayouts(discordPotentialPayoutSummary(filteredPotentialPayout),"Detailed summary copied")}>Copy detailed</button><IconButton icon="download" label="Open all held-loot compact or full-detail Discord messages" disabled={!data.splits.length} onClick={()=>setPayoutExport("held")}/></>}>
+    {allPotentialIncome.length>0&&<div className="potential-player-filter" role="group" aria-label="Filter potential income players">
+     <div className="potential-player-filter-heading"><span><strong>Players shown</strong><small>{potentialIncome.length} of {allPotentialIncome.length}</small></span><span><button disabled={!hiddenPotentialPlayers.size} onClick={()=>setHiddenPotentialPlayers(new Set())}>All</button><button disabled={!potentialIncome.length} onClick={()=>setHiddenPotentialPlayers(new Set(allPotentialIncome.map(person=>person.name.toLowerCase())))}>None</button></span></div>
+     <div className="potential-player-filter-options">{allPotentialIncome.map(person=>{const key=person.name.toLowerCase(),checked=!hiddenPotentialPlayers.has(key);return <label key={person.name}><input type="checkbox" checked={checked} onChange={event=>setHiddenPotentialPlayers(current=>{const next=new Set(current);if(event.target.checked)next.delete(key);else next.add(key);return next})}/><span><strong>{person.name}</strong><small>{money(person.heldSharePp)}</small></span></label>})}</div>
+    </div>}
     <div className="pending-player-cards">
      {potentialIncome.map(person=><article className="pending-player-card" key={person.name}>
       <button className="pending-player-main" onClick={()=>setBreakdown(person)}>
@@ -318,7 +325,7 @@ function SplitsV3({data,run}:{data:AppSnapshot;run:Runner}){
       </button>
       <IconButton icon="clipboard" label={`Copy ${person.name}'s potential payout`} className="pending-player-copy-action" onClick={()=>copyPotentialPayouts(discordPlayerPotentialPayoutSummary(person),`${person.name} summary copied`)}/>
      </article>)}
-     {!potentialIncome.length&&<div className="pending-player-empty">No potential split income is currently tracked.</div>}
+     {!potentialIncome.length&&<div className="pending-player-empty">{allPotentialIncome.length?"No players selected. Check a player above to show their potential income.":"No potential split income is currently tracked."}</div>}
     </div>
    </Card>
    <SaleReconciliation splits={data.splits} run={run}/>
@@ -485,7 +492,7 @@ function LiveV4({data,run}:{data:AppSnapshot;run:Runner}){
  const trackedSources=new Set(data.tracked.map(item=>item.sourceLootId).filter((id):id is number=>id!=null));
  const path=data.settings.active_log_path||"",file=path.split(/[\\/]/).pop();
  const lootColumns:Column<Loot>[]=[
-  {key:"item",label:"Item",value:row=>row.itemName,render:questItemName,item:itemHoverIdentity},
+  {key:"item",label:"Item",value:row=>row.itemName,render:row=><SpellHover value={row.itemName}/>,item:itemHoverIdentity,decorate:questItemName},
   {key:"value",label:"Price",value:row=>row.valuePp||0,render:row=>money(row.valuePp)},
   {key:"window",label:"Market Window",value:row=>marketWindow(row.valuePp,row.valueBasis)},
   {key:"mob",label:"Dropped By",value:row=>row.mobName||""},
@@ -512,7 +519,7 @@ function LinkedLootPage({data,run}:{data:AppSnapshot;run:Runner}){
  const columns:Column<LinkedLoot>[]=[
   {key:"speaker",label:"Said By",value:row=>row.speakerName},
   {key:"channel",label:"Channel",value:row=>row.channel,render:row=><span className={"pill "+(row.channel==="group"?"success":"info")}>{row.channel}</span>},
-  {key:"item",label:"Linked Item",value:row=>row.itemName,render:questItemName,item:itemHoverIdentity},
+  {key:"item",label:"Linked Item",value:row=>row.itemName,render:row=><SpellHover value={row.itemName}/>,item:itemHoverIdentity,decorate:questItemName},
   {key:"value",label:"Price",value:row=>row.valuePp||0,render:row=>money(row.valuePp)},
   {key:"basis",label:"Market Window",value:row=>marketWindow(row.valuePp,row.valueBasis)},
   {key:"samples",label:"Samples",value:row=>row.count30d},

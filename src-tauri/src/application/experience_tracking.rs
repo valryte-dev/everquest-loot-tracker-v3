@@ -1,5 +1,5 @@
 use crate::infrastructure::{database::Database, screen_capture};
-use chrono::Local;
+use chrono::{Local, NaiveDateTime, TimeDelta};
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -412,6 +412,7 @@ fn confirmed_level_rollover(
     database: &Database,
     character: &str,
     hue: usize,
+    observed_at: NaiveDateTime,
 ) -> Result<Option<Estimate>, String> {
     let connection = database.connect().map_err(|error| error.to_string())?;
     let previous: Option<(String, Option<i64>)> = connection
@@ -429,6 +430,11 @@ fn confirmed_level_rollover(
     let Some((previous_time, Some(previous_level))) = previous else {
         return Ok(None);
     };
+    // An unreadable gauge well after a ding is not evidence of an empty bar.
+    let recent_cutoff = (observed_at - TimeDelta::minutes(1))
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string();
+    let observed_at = observed_at.format("%Y-%m-%d %H:%M:%S").to_string();
     let gained_level: Option<i64> = connection
         .query_row(
             "SELECT level
@@ -437,9 +443,16 @@ fn confirmed_level_rollover(
                AND direction='gained'
                AND happened_at>?
                AND level>?
+               AND happened_at BETWEEN ? AND ?
              ORDER BY happened_at DESC,id DESC
              LIMIT 1",
-            params![character, previous_time, previous_level],
+            params![
+                character,
+                previous_time,
+                previous_level,
+                recent_cutoff,
+                observed_at
+            ],
             |row| row.get(0),
         )
         .optional()
@@ -456,13 +469,17 @@ fn reliable_estimate(
     character: &str,
     hue: usize,
     measured: Result<Estimate, String>,
+    observed_at: NaiveDateTime,
 ) -> Result<Estimate, String> {
     match measured {
         Ok(value) if value.confidence >= 0.55 => Ok(value),
-        Ok(_) => confirmed_level_rollover(database, character, hue)?.ok_or_else(|| {
-            "The XP bar was visible, but this reading was not reliable enough to save.".to_owned()
-        }),
-        Err(error) => confirmed_level_rollover(database, character, hue)?.ok_or(error),
+        Ok(_) => {
+            confirmed_level_rollover(database, character, hue, observed_at)?.ok_or_else(|| {
+                "The XP bar was visible, but this reading was not reliable enough to save."
+                    .to_owned()
+            })
+        }
+        Err(error) => confirmed_level_rollover(database, character, hue, observed_at)?.ok_or(error),
     }
 }
 
@@ -571,6 +588,7 @@ pub fn read_now(database: &Database, delay_ms: u64) -> Result<GaugeReading, Stri
         hue,
         estimate(&capture, captured_region, Some(hue))
             .map(|value| apply_scale(value, effective_scale)),
+        Local::now().naive_local(),
     )?;
     remember_verification(&capture, captured_region, &character, hue, scale)?;
     save_observation(database, &character, estimate)
@@ -784,6 +802,7 @@ pub fn start(database: Database, app: tauri::AppHandle, revision: Arc<AtomicU64>
                         scale_for_region(&capture, captured_region, configuration.scale),
                     )
                 }),
+                Local::now().naive_local(),
             ) else {
                 continue;
             };
@@ -931,12 +950,22 @@ mod tests {
             "Tester",
             4,
             Err("No colored XP fill was detected inside the selected bar.".to_owned()),
+            "2026-10-24T12:00:10".parse().unwrap(),
         )
         .unwrap();
 
         assert_eq!(reading.percent, 0.0);
         assert_eq!(reading.hue, 4);
         assert!(reading.confidence >= 0.9);
+
+        assert!(reliable_estimate(
+            &database,
+            "Tester",
+            4,
+            Err("No colored XP fill was detected inside the selected bar.".to_owned()),
+            "2026-10-24T13:00:05".parse().unwrap(),
+        )
+        .is_err());
     }
 
     #[test]
@@ -971,6 +1000,7 @@ mod tests {
             "Tester",
             4,
             Err("No colored XP fill was detected inside the selected bar.".to_owned()),
+            "2026-10-24T12:00:10".parse().unwrap(),
         );
 
         assert!(result.is_err());

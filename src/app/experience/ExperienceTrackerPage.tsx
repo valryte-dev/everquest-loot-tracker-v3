@@ -1,29 +1,14 @@
 import {useCallback,useEffect,useMemo,useRef,useState,type PointerEvent} from "react";
 import {listen} from "@tauri-apps/api/event";
 import {calibrateExperienceGauge,captureExperiencePreview,getExperienceTrackingSnapshot,readExperienceNow,rebuildExperienceHistory,setExperienceCaptureWindow,setExperienceTrackingEnabled,setExperienceTrackingZone} from "../../shared/backend";
-import type {ExperienceCapturePreview,ExperienceGainEvent,ExperienceGaugeRegion,ExperienceHistoryProgress,ExperienceObservation,ExperienceTrackingSnapshot} from "../../shared/contracts";
+import type {ExperienceCapturePreview,ExperienceGaugeRegion,ExperienceHistoryProgress,ExperienceObservation,ExperienceTrackingSnapshot} from "../../shared/contracts";
 import {HistoryAnalytics} from "../history/HistoryCharts";
-import {combinedHistoricalRate,currentLevelWindow,historicalLevelPaces,summarizeExperienceContexts,visualExperienceRate,type ExperienceContextSample,type ExperienceContextSummary} from "./model";
+import {combinedHistoricalRate,contextualizeExperience,currentLevelWindow,historicalLevelPaces,summarizeExperienceContexts,visualExperienceRate,type ExperienceContextSummary} from "./model";
 import "./experience-tracker.css";
 
 const EMPTY:ExperienceTrackingSnapshot={enabled:false,calibrated:false,activeCharacter:"",currentGroup:[],captureWindows:[],observations:[],gainEvents:[],levelEvents:[]};
 const stamp=(value:string)=>new Date(value.includes("T")?value:value.replace(" ","T"));
 const clock=(value:string)=>stamp(value).toLocaleString();
-
-function contextualize(rows:ExperienceObservation[],events:ExperienceGainEvent[]){
- const ordered=[...rows].sort((a,b)=>stamp(a.happenedAt).getTime()-stamp(b.happenedAt).getTime()),result:ExperienceContextSample[]=[];
- for(let index=1;index<ordered.length;index++){
-  const previous=ordered[index-1],current=ordered[index];
-  let gained=current.percent-previous.percent;
-  if(current.level!=null&&previous.level!=null&&current.level===previous.level+1)gained=100-previous.percent+current.percent;
-  if(gained<=0||gained>100)continue;
-  const start=stamp(previous.happenedAt).getTime(),end=stamp(current.happenedAt).getTime();
-  const matched=events.filter(event=>{const time=stamp(event.happenedAt).getTime();return time>start&&time<=end});
-  if(!matched.length)continue;
-  matched.forEach(event=>result.push({event,xp:gained/matched.length}));
- }
- return result;
-}
 
 function Trend({rows}:{rows:ExperienceObservation[]}){
  const points=[...rows].slice(0,80).reverse();
@@ -54,7 +39,7 @@ export function ExperienceTrackerPage(){
  const currentWindow=useMemo(()=>currentLevelWindow(selected,data.observations,data.gainEvents,data.levelEvents),[data,selected]);
  const rows=currentWindow.observations,selectedEvents=currentWindow.gainEvents;
  const latestByCharacter=useMemo(()=>characters.map(character=>{const window=currentLevelWindow(character,data.observations,data.gainEvents,data.levelEvents),latest=window.observations[0],hourRate=visualExperienceRate(window.observations,Date.now()),gains=window.gainEvents.filter(row=>Date.now()-stamp(row.happenedAt).getTime()<=3600000).length;return{character,latest,latestLevel:window.level,hourRate,gains}}),[characters,data]);
- const contextSamples=useMemo(()=>contextualize(rows,selectedEvents),[rows,selectedEvents]);
+ const contextSamples=useMemo(()=>contextualizeExperience(rows,selectedEvents),[rows,selectedEvents]);
  const historicalPaces=useMemo(()=>historicalLevelPaces(data.levelEvents.filter(row=>row.character===selected),allSelectedEvents),[data.levelEvents,allSelectedEvents,selected]);
  const historicalRate=useMemo(()=>combinedHistoricalRate(historicalPaces),[historicalPaces]);
  const zoneRows=useMemo(()=>summarizeExperienceContexts(contextSamples,selectedEvents,event=>event.zoneName||"Unknown zone",event=>event.zoneEvidence&&`${event.zoneEvidence} evidence`),[contextSamples,selectedEvents]);

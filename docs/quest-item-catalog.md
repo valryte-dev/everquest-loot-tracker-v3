@@ -37,4 +37,6 @@ The workspace provides category tabs, a class selector, text filtering with a on
 
 Live Loot and Linked Loot snapshots reuse the same catalog to mark recognized components as **Quest pieces**. The row shows the matching quest name, and the shared item hover card lists every matching quest, class, reward, faction, and armor slot. Resolution prefers the canonical item ID and uses a normalized captured name only when no canonical match is available; this enrichment runs in the bounded page query and never in the live log parser.
 
+Hover over or tab to the quest text itself to preview its reward separately from the component. A single catalogued reward uses the shared item card; components used by multiple quests show a reward list. Click that list's quest text to pin it open, then select each reward to load its item card. Close it with the close button, Escape, or a click outside. Armor entries without an exact item in the catalog show the recorded class, faction, and slot rather than guessing an item.
+
 Repeated requirements shared by multiple quests are counted once in the page-level owned-value summary. Quest readiness remains scoped to each quest.

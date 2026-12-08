@@ -540,6 +540,8 @@ Existing item-wide completed sales are migrated by creating an individual paymen
 
 The Phase 1 potential-income panel provides separate **Copy brief** and **Copy detailed** actions for Discord-friendly Markdown summaries of currently held, unsold split loot. Each player card also provides a clipboard icon that copies only that canonical player's potential payout and item details.
 
+The panel provides checkbox filtering by canonical player, with one-click **All** and **None** controls. The visible cards and the brief/detailed potential-payout copies use the checked-player subset. The held-loot compact/full-detail export remains an all-items lifecycle export and is intentionally not narrowed by this display filter.
+
 The export must be generated from the same alias-consolidated `SplitPayoutSummary` model rendered by the UI. It must not recalculate participants or payouts through a separate data path.
 
 The brief export contains only the canonical player names and their potential totals. The detailed and individual-player exports include:

@@ -116,6 +116,98 @@ pub struct SpawnTimerSnapshot {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct BotTimerActivityResult {
+    accepted: bool,
+    duplicate: bool,
+    mob_name: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotTimerActivity {
+    activity_id: String,
+    happened_at: String,
+    mob_name: String,
+    author_name: String,
+    guild_id: String,
+    channel_id: String,
+    action: String,
+}
+
+pub fn record_bot_activity(
+    database: &Database,
+    activity: &BotTimerActivity,
+    raw_json: &str,
+) -> Result<BotTimerActivityResult, String> {
+    let activity_id = activity.activity_id.trim();
+    let mob_name = activity.mob_name.trim();
+    let author_name = activity.author_name.trim();
+    let action = activity.action.trim().to_ascii_lowercase();
+    if activity_id.is_empty()
+        || activity_id.len() > 64
+        || !activity_id.chars().all(|value| value.is_ascii_digit())
+        || mob_name.is_empty()
+        || mob_name.len() > 160
+        || author_name.is_empty()
+        || author_name.len() > 100
+        || !matches!(action.as_str(), "tod" | "update")
+        || raw_json.len() > 16 * 1024
+    {
+        return Err("The Discord timer activity is invalid.".into());
+    }
+    let happened_at = DateTime::parse_from_rfc3339(&activity.happened_at)
+        .map_err(|_| "The Discord timer timestamp is invalid.".to_string())?
+        .with_timezone(&Local);
+    let now = Local::now();
+    if happened_at > now + Duration::minutes(5) || happened_at < now - Duration::days(90) {
+        return Err("The Discord timer timestamp is outside the accepted range.".into());
+    }
+
+    let _guard = database.writer_guard();
+    let connection = database.connect().map_err(|error| error.to_string())?;
+    let overrides = load_overrides(&connection)?;
+    let normalized = normalize(mob_name);
+    let matched = overrides
+        .iter()
+        .find(|entry| {
+            normalize(&entry.nickname) == normalized
+                || normalize(&entry.mob_name) == normalized
+                || entry
+                    .short_name
+                    .as_deref()
+                    .is_some_and(|name| normalize(name) == normalized)
+        })
+        .ok_or_else(|| format!("{mob_name} is not in the spawn timer catalogue."))?;
+
+    let inserted = connection
+        .execute(
+            "INSERT OR IGNORE INTO discord_timer_activities(
+                activity_id,happened_at,mob_name,nickname,zone_name,author_name,
+                guild_id,channel_id,action,raw_json
+             ) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            params![
+                activity_id,
+                happened_at.to_rfc3339(),
+                matched.mob_name,
+                matched.nickname,
+                matched.zone_name,
+                author_name,
+                activity.guild_id.trim(),
+                activity.channel_id.trim(),
+                action,
+                raw_json
+            ],
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(BotTimerActivityResult {
+        accepted: inserted > 0,
+        duplicate: inserted == 0,
+        mob_name: matched.mob_name.clone(),
+    })
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SpawnTimerLookupResult {
     zone_name: String,
     mob_name: String,
@@ -1089,6 +1181,11 @@ pub fn snapshot(database: &Database) -> Result<SpawnTimerSnapshot, String> {
                     'timerTrigger' AS origin_kind,t.raw_line,1
              FROM spawn_timer_trigger_history t
              WHERE t.happened_at>=datetime('now','localtime','-14 days')
+             UNION ALL
+             SELECT -100000000-t.id,t.happened_at,'Discord: ' || t.author_name,t.mob_name,NULL,
+                    t.zone_name,'botActivity' AS origin_kind,t.raw_json,1
+             FROM discord_timer_activities t
+             WHERE t.happened_at>=datetime('now','localtime','-14 days')
              ORDER BY happened_at DESC,id DESC LIMIT 10000",
         )
         .map_err(|error| error.to_string())?;
@@ -1570,6 +1667,51 @@ mod tests {
             .any(|result| result.mob_name == "Derakor the Vindicator"
                 && result.respawn_seconds == 480 * 60
                 && result.window_seconds == 60 * 60));
+    }
+
+    #[test]
+    fn discord_timer_activity_is_canonical_durable_and_idempotent() {
+        let directory = tempdir().unwrap();
+        let database = Database::open(directory.path().join("discord-timers.sqlite3")).unwrap();
+        database.migrate().unwrap();
+        let happened_at = (Local::now() - Duration::seconds(10)).to_rfc3339();
+        let activity = BotTimerActivity {
+            activity_id: "1440000000000000000".into(),
+            happened_at,
+            mob_name: "vindi".into(),
+            author_name: "TimerCaller".into(),
+            guild_id: "guild-1".into(),
+            channel_id: "channel-1".into(),
+            action: "tod".into(),
+        };
+        let first = record_bot_activity(
+            &database,
+            &activity,
+            r#"{"activityId":"1440000000000000000"}"#,
+        )
+        .unwrap();
+        assert!(first.accepted);
+        assert!(!first.duplicate);
+        assert_eq!(first.mob_name, "Derakor the Vindicator");
+
+        let duplicate = record_bot_activity(
+            &database,
+            &activity,
+            r#"{"activityId":"1440000000000000000"}"#,
+        )
+        .unwrap();
+        assert!(!duplicate.accepted);
+        assert!(duplicate.duplicate);
+
+        let timers = snapshot(&database).unwrap();
+        let imported = timers
+            .timers
+            .iter()
+            .find(|timer| timer.origin_kind == "botActivity")
+            .unwrap();
+        assert_eq!(imported.mob_name, "Derakor the Vindicator");
+        assert_eq!(imported.zone_name.as_deref(), Some("Kael Drakkel"));
+        assert_eq!(imported.character, "Discord: TimerCaller");
     }
 
     #[test]

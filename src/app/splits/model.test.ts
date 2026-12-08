@@ -1,6 +1,6 @@
 import {describe,expect,it} from "vitest";
 import type {History} from "../../shared/contracts";
-import {buildSplitPayoutSummary,discordPlayerPotentialPayoutSummary,discordPotentialPayoutBriefSummary,discordPotentialPayoutSummary,discordSoldItemsSummary,groupSplitPeople,soldItemsCompactMessages,soldItemsFullDetailMessages,splitPayoutCompactMessages,splitPayoutFullDetailMessages} from "./model";
+import {buildSplitPayoutSummary,discordPlayerPotentialPayoutSummary,discordPotentialPayoutBriefSummary,discordPotentialPayoutSummary,discordSoldItemsSummary,filterPotentialPayoutSummary,groupSplitPeople,soldItemsCompactMessages,soldItemsFullDetailMessages,splitPayoutCompactMessages,splitPayoutFullDetailMessages} from "./model";
 
 describe("buildSplitPayoutSummary",()=>{
  it("tracks payments independently per canonical participant",()=>{
@@ -68,6 +68,19 @@ describe("discordPotentialPayoutSummary",()=>{
  });
  it("provides a useful empty-state message",()=>{
   expect(discordPotentialPayoutSummary(buildSplitPayoutSummary([],[],[]))).toContain("No unsold split loot");
+ });
+ it("filters potential players and keeps unique held-item totals for copy summaries",()=>{
+  const summary=buildSplitPayoutSummary([
+   {key:"held-1",itemName:"Shared Crown",addedAt:"2026-08-01",payoutValuePp:100,attendees:["Alpha","Beta"]},
+   {key:"held-2",itemName:"Alpha Ring",addedAt:"2026-08-02",payoutValuePp:40,attendees:["Alpha"]},
+  ],[],[]);
+  const filtered=filterPotentialPayoutSummary(summary,["Alpha"]);
+  expect(filtered.people.map(person=>person.name)).toEqual(["Alpha"]);
+  expect(filtered.heldCount).toBe(2);
+  expect(filtered.heldValuePp).toBe(140);
+  expect(discordPotentialPayoutBriefSummary(filtered)).toContain("**Alpha:** 90 pp");
+  expect(discordPotentialPayoutBriefSummary(filtered)).not.toContain("Beta");
+  expect(discordPotentialPayoutSummary(filterPotentialPayoutSummary(summary,[]))).toContain("No unsold split loot");
  });
 });
 

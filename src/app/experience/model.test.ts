@@ -1,6 +1,6 @@
 import {describe,expect,it} from "vitest";
 import type {ExperienceGainEvent,ExperienceLevelEvent,ExperienceObservation} from "../../shared/contracts";
-import {combinedHistoricalRate,currentLevelWindow,historicalLevelPaces,summarizeExperienceContexts,visualExperienceRate} from "./model";
+import {combinedHistoricalRate,contextualizeExperience,currentLevelWindow,historicalLevelPaces,summarizeExperienceContexts,visualExperienceRate} from "./model";
 
 const level=(id:number,happenedAt:string,value:number,direction:"gained"|"lost"="gained"):ExperienceLevelEvent=>({id,happenedAt,character:"Tester",level:value,direction,sourceFile:"eqlog_Tester.txt"});
 const gain=(id:number,happenedAt:string):ExperienceGainEvent=>({id,happenedAt,character:"Tester",groupMembers:["Tester"]});
@@ -116,11 +116,33 @@ describe("current level window",()=>{
 });
 
 describe("experience context summaries",()=>{
+ it("does not count an inferred reset followed by Utrido's 74% reading as earned XP",()=>{
+  const rows=[
+   {...observation(1,"2026-12-03 16:42:35",0,47),confidence:.95},
+   observation(2,"2026-12-03 16:43:03",74,47),
+   observation(3,"2026-12-03 16:44:10",75,47),
+   observation(4,"2026-12-03 16:45:30",76,47),
+  ];
+  const events=[gain(1,"2026-12-03 16:42:50"),gain(2,"2026-12-03 16:43:58"),gain(3,"2026-12-03 16:45:12")];
+  const [summary]=summarizeExperienceContexts(contextualizeExperience(rows,events),events,()=>"Solo");
+  expect(summary).toMatchObject({gains:3,correlatedGains:2,xpPerGain:1});
+  expect(summary.perHour).toBeCloseTo(7200/147);
+  expect(visualExperienceRate(rows,new Date("2026-12-03T16:46:00").getTime())).toBeCloseTo(7200/147);
+ });
+
+ it("allocates the reading interval once and ignores gains across an inactive gap",()=>{
+  const rows=[observation(1,"2026-12-03 07:00:00",1),observation(2,"2026-12-03 08:00:00",80),observation(3,"2026-12-03 08:02:00",82)];
+  const events=[gain(1,"2026-12-03 07:59:00"),gain(2,"2026-12-03 08:01:59"),gain(3,"2026-12-03 08:02:00")];
+  const samples=contextualizeExperience(rows,events);
+  expect(samples.map(({event,xp,activeMs})=>[event.id,xp,activeMs])).toEqual([[2,1,60_000],[3,1,60_000]]);
+  expect(summarizeExperienceContexts(samples,events,()=>"Solo")[0].perHour).toBeCloseTo(60);
+ });
+
  it("shows a newly observed roster before the next visual gauge reading",()=>{
   const solo={...gain(1,"2026-11-04 06:00:00"),groupMembers:["Utrido"]};
   const grouped={...gain(2,"2026-11-04 06:09:02"),groupMembers:["Utrido","Verosson"]};
   const rows=summarizeExperienceContexts(
-   [{event:solo,xp:.75}],
+   [{event:solo,xp:.75,activeMs:60_000}],
    [solo,grouped],
    event=>`${event.groupMembers.length} players`,
    event=>event.groupMembers.join(", "),

@@ -560,3 +560,7 @@ This addresses the most visible performance risks without changing the user-faci
 # Map feature boundary (schema 54)
 
 The map implementation is owned by `application/map_tracking.rs` and `app/map/`. Shared log parsing emits typed zone and integer-millipoint location events; the feature persists one latest position per character and exposes a dedicated typed `map_snapshot` command. EqTool geometry remains static, local, lazy-loaded page data and is canvas-rendered rather than added to the global snapshot or application database.
+
+## XP efficiency estimates
+
+The Experience page derives per-gain and per-hour estimates from adjacent measured readings in the current level, at most ten minutes apart. It allocates both the measured change and the elapsed time across the XP messages in that interval. Inferred zero readings from a confirmed level rollover do not count as measured XP; older saved observations remain intact. The log gain count is independent of how many gains have usable readings.

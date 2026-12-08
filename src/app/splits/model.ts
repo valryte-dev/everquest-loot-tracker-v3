@@ -4,6 +4,7 @@ export type ContributionStatus="held"|"pending"|"paid"|"consumed";
 export interface PayoutContribution{key:string;itemName:string;status:ContributionStatus;totalValuePp:number;shareValuePp:number;participantCount:number;mobName?:string;holderName?:string;note?:string;happenedAt:string;paidAt?:string}
 export interface PersonPayoutSummary{name:string;heldSharePp:number;pendingSharePp:number;paidSharePp:number;consumedSharePp:number;totalTrackedPp:number;heldItems:number;pendingItems:number;paidItems:number;consumedItems:number;contributions:PayoutContribution[]}
 export interface SplitPayoutSummary{people:PersonPayoutSummary[];heldValuePp:number;pendingValuePp:number;paidValuePp:number;consumedValuePp:number;heldCount:number;pendingCount:number;paidCount:number;consumedCount:number}
+export type PotentialPayoutSummary=Pick<SplitPayoutSummary,"people"|"heldValuePp"|"heldCount">;
 export interface SplitPeopleGroups{current:string[];acrossSplits:string[];others:string[]}
 
 export function groupSplitPeople(current:string[],splitPeople:string[],members:string[],query=""):SplitPeopleGroups{
@@ -42,9 +43,17 @@ export function buildSplitPayoutSummary(splits:Split[],history:History[],aliases
 }
 const discordMoney=(value:number)=>`${Math.round(value).toLocaleString("en-US")} pp`;
 
-const heldPeople=(summary:SplitPayoutSummary)=>summary.people
+const heldPeople=(summary:PotentialPayoutSummary)=>summary.people
  .filter(person=>person.heldItems>0)
  .sort((a,b)=>b.heldSharePp-a.heldSharePp||a.name.localeCompare(b.name));
+
+export function filterPotentialPayoutSummary(summary:SplitPayoutSummary,includedNames:Iterable<string>):PotentialPayoutSummary{
+ const included=new Set([...includedNames].map(name=>name.trim().toLowerCase()).filter(Boolean));
+ const people=summary.people.filter(person=>person.heldItems>0&&included.has(person.name.trim().toLowerCase()));
+ const heldItems=new Map<string,number>();
+ people.forEach(person=>person.contributions.filter(item=>item.status==="held").forEach(item=>heldItems.set(item.key,item.totalValuePp)));
+ return {people,heldValuePp:[...heldItems.values()].reduce((sum,value)=>sum+value,0),heldCount:heldItems.size};
+}
 
 const heldContributionLines=(person:PersonPayoutSummary)=>person.contributions
  .filter(item=>item.status==="held")
@@ -62,7 +71,7 @@ const boundDiscordMessage=(lines:string[])=>{
  return `${kept.join("\n")}${omission}`;
 };
 
-export function discordPotentialPayoutBriefSummary(summary:SplitPayoutSummary):string{
+export function discordPotentialPayoutBriefSummary(summary:PotentialPayoutSummary):string{
  const people=heldPeople(summary);
  if(!people.length)return "**Potential Split Payouts**\n_No unsold split loot is currently tracked._";
  return boundDiscordMessage(["**Potential Split Payouts**",...people.map(person=>`- **${person.name}:** ${discordMoney(person.heldSharePp)}`)]);
@@ -78,7 +87,7 @@ export function discordPlayerPotentialPayoutSummary(person:PersonPayoutSummary):
  ]);
 }
 
-export function discordPotentialPayoutSummary(summary:SplitPayoutSummary):string{
+export function discordPotentialPayoutSummary(summary:PotentialPayoutSummary):string{
  const people=heldPeople(summary);
  if(!people.length)return "**Potential Split Payouts**\n_No unsold split loot is currently tracked._";
  const estimatedShares=people.reduce((sum,person)=>sum+person.heldSharePp,0);

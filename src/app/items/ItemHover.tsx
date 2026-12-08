@@ -1,4 +1,4 @@
-import {useEffect,useRef,useState,type ReactNode} from "react";
+import {useEffect,useId,useRef,useState,type ReactNode} from "react";
 import {createPortal} from "react-dom";
 import {getWardrobeCatalogItem} from "../../shared/backend";
 import type {QuestUsage,WardrobeCatalogItem} from "../../shared/contracts";
@@ -40,41 +40,120 @@ const iconPath=(iconId?:number)=>iconId&&iconId>0?`/item-icons/Item_${iconId}.pn
 const pp=(value?:number)=>value&&value>0?`${Math.round(value).toLocaleString()} pp`:"No market estimate";
 
 export interface ItemHoverIdentity {itemName:string;itemId?:number;iconId?:number;valuePp?:number;details?:WardrobeCatalogItem;questUses?:QuestUsage[]}
-export interface ItemHoverProps extends ItemHoverIdentity {children:ReactNode;focusable?:boolean;className?:string;title?:string}
+export interface ItemHoverProps extends ItemHoverIdentity {children:ReactNode;focusable?:boolean;className?:string;title?:string;accessibleLabel?:string}
 
-export function ItemHover({itemName,itemId,iconId,valuePp,details,questUses=[],children,focusable=true,className="",title}:ItemHoverProps){
- const anchor=useRef<HTMLSpanElement>(null);
+export function ItemHover({itemName,itemId,iconId,valuePp,details,questUses=[],children,focusable=true,className="",title,accessibleLabel}:ItemHoverProps){
  const mounted=useRef(true);
  const[state,setState]=useState<LoadState>(details?{kind:"ready",item:details}:{kind:"idle"});
- const[visible,setVisible]=useState(false);
- const[position,setPosition]=useState({top:0,left:0});
  useEffect(()=>{mounted.current=true;return()=>{mounted.current=false}},[]);
  useEffect(()=>setState(details?{kind:"ready",item:details}:{kind:"idle"}),[details,itemId,itemName]);
+ const load=()=>{
+  if(state.kind==="idle"&&!details){setState({kind:"loading"});requestItem(itemId,itemName).then(item=>{if(mounted.current)setState({kind:"ready",item})}).catch(()=>{if(mounted.current)setState({kind:"error"})})}
+ };
+ return <HoverCard className={className} focusable={focusable} title={title} accessibleLabel={accessibleLabel} onShow={load} content={()=><ItemCard name={itemName} itemId={itemId} iconId={iconId} valuePp={valuePp} questUses={questUses} state={state}/>}>{children}</HoverCard>;
+}
+
+function HoverCard({children,content,onShow,focusable=true,className="",title,accessibleLabel}:{children:ReactNode;content:()=>ReactNode;onShow?:()=>void;focusable?:boolean;className?:string;title?:string;accessibleLabel?:string}){
+ const anchor=useRef<HTMLSpanElement>(null);
+ const[visible,setVisible]=useState(false);
+ const[position,setPosition]=useState({top:0,left:0});
  const show=()=>{
   const rect=anchor.current?.getBoundingClientRect();
   if(rect){const below=rect.bottom+8;const top=below+430<=window.innerHeight?below:Math.max(12,rect.top-438);setPosition({top,left:Math.max(12,Math.min(rect.left,window.innerWidth-412))})}
   setVisible(true);
-  if(state.kind==="idle"&&!details){setState({kind:"loading"});requestItem(itemId,itemName).then(item=>{if(mounted.current)setState({kind:"ready",item})}).catch(()=>{if(mounted.current)setState({kind:"error"})})}
+  onShow?.();
  };
- return <span ref={anchor} className={`item-hover-anchor ${className}`.trim()} title={title} tabIndex={focusable?0:undefined} onMouseEnter={show} onMouseLeave={()=>setVisible(false)} onFocus={show} onBlur={()=>setVisible(false)}>
+ return <span ref={anchor} className={`item-hover-anchor ${className}`.trim()} title={title} aria-label={accessibleLabel} tabIndex={focusable?0:undefined} onMouseEnter={show} onMouseLeave={()=>setVisible(false)} onFocus={show} onBlur={()=>setVisible(false)} onKeyDown={event=>{if(event.key==="Escape")setVisible(false)}}>
   {children}
-  {visible&&createPortal(<aside className="item-popover" style={position} role="tooltip"><ItemCard name={itemName} itemId={itemId} iconId={iconId} valuePp={valuePp} questUses={questUses} state={state}/></aside>,document.body)}
+  {visible&&createPortal(<aside className="item-popover" style={position} role="tooltip">{content()}</aside>,document.body)}
  </span>;
 }
 
 const categoryLabel=(category:QuestUsage["category"])=>category==="plane_of_sky"?"Plane of Sky":category==="velious_armor"?"Velious armor":"Epic quest";
 const questTitle=(usage:QuestUsage)=>usage.rewardName&&usage.rewardName!==usage.questName?`${usage.questName} → ${usage.rewardName}`:usage.questName;
+const hasRewardItem=(usage:QuestUsage)=>!!usage.rewardName&&(usage.category!=="velious_armor"||usage.rewardItemId!=null);
 
 export function QuestItemLabel({children,questUses=[]}:{children:ReactNode;questUses?:QuestUsage[]}){
  if(!questUses.length)return <>{children}</>;
- const label=questUses.length===1?questUses[0].questName:`${questUses[0].questName} +${questUses.length-1}`;
- const title=questUses.map(usage=>`${usage.className} · ${questTitle(usage)}`).join("\n");
- return <span className="quest-item-label">{children}<small title={title}><b>Quest piece</b>{label}</small></span>;
+ const [first,...rest]=questUses;
+ const label=rest.length?`${first.questName} +${rest.length}`:first.questName;
+ const title=questUses.map(usage=>`${usage.className} · ${usage.questName}: ${usage.rewardName||"Reward not listed"}`).join("\n");
+ return <span className="quest-item-label">{children}<small><b>Quest piece</b>{!rest.length&&hasRewardItem(first)
+  ?<ItemHover itemName={first.rewardName} itemId={first.rewardItemId} iconId={first.rewardIconId} className="quest-reward-trigger" accessibleLabel={title}>{label}</ItemHover>
+  :<QuestRewardPicker questUses={questUses} label={label} accessibleLabel={title}/>}</small></span>;
 }
 
-function QuestUsageSection({questUses}:{questUses:QuestUsage[]}){
+function QuestRewardPicker({questUses,label,accessibleLabel}:{questUses:QuestUsage[];label:string;accessibleLabel:string}){
+ const panelId=useId();
+ const trigger=useRef<HTMLButtonElement>(null),panel=useRef<HTMLElement>(null),closeButton=useRef<HTMLButtonElement>(null);
+ const suppressFocusPreview=useRef(false);
+ const [hovered,setHovered]=useState(false),[pinned,setPinned]=useState(false);
+ const [position,setPosition]=useState({top:0,left:0});
+ const [selectedId,setSelectedId]=useState<number>();
+ const selected=questUses.find(usage=>usage.entryId===selectedId);
+ const openAtTrigger=()=>{
+  const rect=trigger.current?.getBoundingClientRect();
+  if(rect)setPosition({top:Math.max(12,Math.min(rect.bottom+8,window.innerHeight-480)),left:Math.max(12,Math.min(rect.left,window.innerWidth-412))});
+ };
+ const dismiss=()=>{
+  setPinned(false);
+  setHovered(false);
+  if(document.activeElement!==trigger.current){
+   suppressFocusPreview.current=true;
+   trigger.current?.focus();
+   suppressFocusPreview.current=false;
+  }
+ };
+ useEffect(()=>{
+  if(!pinned)return;
+  closeButton.current?.focus();
+  const outside=(event:PointerEvent)=>{
+   const target=event.target;
+   if(target instanceof Node&&!panel.current?.contains(target)&&!trigger.current?.contains(target)){
+    setPinned(false);
+    setHovered(false);
+   }
+  };
+  document.addEventListener("pointerdown",outside);
+  return()=>document.removeEventListener("pointerdown",outside);
+ },[pinned]);
+ return <>
+  <button type="button" ref={trigger} className="item-hover-anchor quest-reward-trigger quest-reward-picker-button" aria-label={accessibleLabel}
+   aria-haspopup="dialog" aria-expanded={pinned} aria-controls={pinned?panelId:undefined}
+   onMouseEnter={()=>{if(!pinned){openAtTrigger();setHovered(true)}}} onMouseLeave={()=>setHovered(false)}
+   onFocus={()=>{if(!pinned&&!suppressFocusPreview.current){openAtTrigger();setHovered(true)}}} onBlur={()=>setHovered(false)}
+   onKeyDown={event=>{if(event.key==="Escape")dismiss()}}
+   onClick={event=>{event.stopPropagation();if(pinned)dismiss();else{openAtTrigger();setHovered(false);setPinned(true)}}}>{label}</button>
+  {pinned?createPortal(<section ref={panel} id={panelId} role="dialog" aria-label="Quest rewards" className="item-popover item-card quest-reward-picker" style={position}
+   onClick={event=>event.stopPropagation()} onKeyDown={event=>{if(event.key==="Escape"){event.stopPropagation();dismiss()}}}>
+   <div className="quest-reward-picker-header"><strong>Quest rewards</strong><button type="button" ref={closeButton} aria-label="Close quest rewards" onClick={dismiss}>×</button></div>
+   <div className="quest-reward-options">{questUses.map(usage=><button key={usage.entryId} type="button" aria-pressed={selectedId===usage.entryId} onClick={()=>setSelectedId(usage.entryId)}>
+    <small>{usage.questName}</small><strong>{usage.rewardName||"Reward not listed"}</strong>
+   </button>)}</div>
+   {selected?<QuestRewardDetails key={selected.entryId} usage={selected}/>:<p className="quest-reward-prompt">Select a reward to see its item details.</p>}
+  </section>,document.body):hovered&&createPortal(<aside className="item-popover" style={position} role="tooltip">
+   <div className="item-card quest-reward-list"><QuestUsageSection questUses={questUses} heading="Quest rewards"/><p className="quest-reward-prompt">Click to keep open and inspect rewards.</p></div>
+  </aside>,document.body)}
+ </>;
+}
+
+function QuestRewardDetails({usage}:{usage:QuestUsage}){
+ const {rewardName,rewardItemId,rewardIconId}=usage;
+ const canLoad=hasRewardItem(usage);
+ const [state,setState]=useState<LoadState>(canLoad?{kind:"loading"}:{kind:"idle"});
+ useEffect(()=>{
+  if(!canLoad)return;
+  let active=true;
+  requestItem(rewardItemId,rewardName).then(item=>{if(active)setState({kind:"ready",item})}).catch(()=>{if(active)setState({kind:"error"})});
+  return()=>{active=false};
+ },[canLoad,rewardItemId,rewardName]);
+ if(!canLoad)return <p className="quest-reward-prompt">{[usage.className,usage.faction,usage.slot].filter(Boolean).join(" / ")}. No exact reward item is listed in the catalog.</p>;
+ return <ItemCard name={rewardName} itemId={rewardItemId} iconId={rewardIconId} questUses={[]} state={state}/>;
+}
+
+function QuestUsageSection({questUses,heading}:{questUses:QuestUsage[];heading?:string}){
  if(!questUses.length)return null;
- return <section className="item-quest-uses"><strong>Used for {questUses.length} quest{questUses.length===1?"":"s"}</strong>{questUses.map(usage=><p key={`${usage.entryId}:${usage.questName}`}><b>{categoryLabel(usage.category)} · {usage.className}</b><span>{questTitle(usage)}</span>{(usage.slot||usage.faction)&&<em>{[usage.faction,usage.slot].filter(Boolean).join(" · ")}</em>}</p>)}</section>;
+ return <section className="item-quest-uses"><strong>{heading??`Used for ${questUses.length} quest${questUses.length===1?"":"s"}`}</strong>{questUses.map(usage=><p key={`${usage.entryId}:${usage.questName}`}><b>{heading?usage.questName:`${categoryLabel(usage.category)} · ${usage.className}`}</b><span>{heading?usage.rewardName||"Reward not listed":questTitle(usage)}</span>{(usage.slot||usage.faction)&&<em>{[usage.faction,usage.slot].filter(Boolean).join(" · ")}</em>}</p>)}</section>;
 }
 
 function ItemCard({name,itemId,iconId,valuePp,questUses,state}:{name:string;itemId?:number;iconId?:number;valuePp?:number;questUses:QuestUsage[];state:LoadState}){

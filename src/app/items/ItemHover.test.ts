@@ -27,9 +27,23 @@ describe("item hover summary",()=>{
   expect(itemHoverCacheKey(6832,"Part of a Large Key")).not.toBe(itemHoverCacheKey(6832,"Spell: Quivering Veil of Xarn"));
  });
  it("labels quest components with the quest they advance",()=>{
-  const html=renderToStaticMarkup(createElement(QuestItemLabel,{questUses:[quest],children:"Jade Reaver"}));
+  const html=renderToStaticMarkup(createElement(QuestItemLabel,{questUses:[quest],children:createElement(ItemHover,{itemName:"Jade Reaver",children:"Jade Reaver"})}));
   expect(html).toContain("Quest piece");
   expect(html).toContain("Druid Epic");
   expect(html).toContain("Nature Walker&#x27;s Scimitar");
+  expect(html).toContain("Jade Reaver</span><small>");
+  expect(html).toMatch(/quest-reward-trigger" aria-label="[^"]+" tabindex="0"/);
+ });
+ it("offers a keyboard-activatable reward picker for Sweet Nectar's three quests",()=>{
+  const questUses:QuestUsage[]=[
+   ["Enchanter Test of Incapacitation","Rod of the Protecting Winds"],
+   ["Magician Test of Displacement","Staff of Elemental Mastery: Air"],
+   ["Magician Test of Gesticulation","Staff of The Magister"],
+  ].map(([questName,rewardName],index)=>({...quest,entryId:index+1,category:"plane_of_sky",className:index?"Magician":"Enchanter",questName,rewardName}));
+  const html=renderToStaticMarkup(createElement(QuestItemLabel,{questUses,children:"Sweet Nectar"}));
+  expect(html).toContain('<button type="button"');
+  expect(html).toContain('aria-haspopup="dialog" aria-expanded="false"');
+  expect(html).toContain("Enchanter Test of Incapacitation +2</button>");
+  questUses.forEach(usage=>expect(html).toContain(usage.rewardName));
  });
 });

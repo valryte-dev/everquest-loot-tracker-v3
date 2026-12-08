@@ -6,7 +6,7 @@ export interface FriendsEditResult { sourceCharacter:string; friendCount:number;
 export interface FriendsSyncResult { sourceCharacter:string; friendCount:number; appliedCount:number; targetCharacters:string[]; backupDirectory:string }
 export interface ModelPackStatus { installed:boolean; valid:boolean; latestVersion:string; updateAvailable:boolean; name?:string; version?:string; path?:string; sourceUrl?:string; assetBaseUrl?:string; modelCount:number; fileCount:number; bytes:number; verifiedAt?:string; error?:string }
 export interface Member { id:number; name:string; active:boolean }
-export interface QuestUsage { entryId:number; category:"plane_of_sky"|"velious_armor"|"epic"; className:string; questName:string; rewardName:string; slot:string; faction:string; sourceUrl:string }
+export interface QuestUsage { entryId:number; category:"plane_of_sky"|"velious_armor"|"epic"; className:string; questName:string; rewardName:string; rewardItemId?:number; rewardIconId?:number; slot:string; faction:string; sourceUrl:string }
 export interface Loot { id:number; happenedAt:string; itemName:string; itemId?:number; mobName?:string; looterName?:string; valuePp?:number; valueBasis?:string; valueSamples?:number; splitListed:boolean; attendees:string[]; questUses:QuestUsage[] }
 export interface Split { key:string; itemName:string; addedAt:string; mobName?:string; looterName?:string; payoutValuePp?:number; marketValuePp?:number; marketValueBasis?:string; marketValueSamples?:number; attendees:string[] }
 export interface SplitSaleReconciliationSale { key:string; valuePp:number; note:string }
@@ -29,6 +29,7 @@ export interface SpawnKillScanMob { nickname:string; mobName:string; zoneName?:s
 export interface SpawnKillScanOptions { activeCharacter?:string; characters:string[]; mobs:SpawnKillScanMob[] }
 export interface SpawnKillScanResult { nickname:string; mobName:string; character:string; killedAt:string; zoneName?:string; sourceKind:"confirmedKill"|"timerTrigger"|"combatRecord"; encounterId?:number }
 export interface SpawnTimerSnapshot { generatedAt:string; lingerSeconds:number; timers:SpawnTimer[]; globalTimers:GlobalSpawnTimer[]; catalog:SpawnCatalogSummary }
+export interface TimerSyncStatus { configured:boolean; enabled:boolean; discordHandle?:string; discordUserId?:string; discordAvatarUrl?:string; discordPaired:boolean; oauthPending:boolean; oauthError?:string; pending:number; delivered:number; lastDeliveredAt?:string; lastError?:string }
 export interface ExperienceGaugeRegion { x:number; y:number; width:number; height:number }
 export interface ExperienceCapturePreview { title:string; width:number; height:number; dataUrl:string; rawPercent?:number; adjustedPercent?:number; confidence?:number }
 export interface ExperienceCaptureWindow { id:string; title:string; processName:string }

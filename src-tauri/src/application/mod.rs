@@ -23,6 +23,7 @@ mod spawn_timers;
 mod spell_research;
 mod split_reconciliation;
 mod system_tasks;
+mod timer_sync;
 mod wardrobe_catalog;
 
 pub use portrait_studio::{
@@ -125,6 +126,7 @@ impl AppState {
             app_handle.clone(),
             self.revision.clone(),
         );
+        timer_sync::start(self.database.clone());
         services::start_web(self.database_path.clone());
     }
 }
@@ -208,6 +210,65 @@ pub fn spawn_timer_linger_set(
     linger_seconds: i64,
 ) -> Result<(), String> {
     spawn_timers::set_linger_seconds(&state.database, linger_seconds)
+}
+
+#[tauri::command]
+pub fn timer_sync_status(
+    state: tauri::State<'_, AppState>,
+) -> Result<timer_sync::TimerSyncStatus, String> {
+    timer_sync::status(&state.database)
+}
+
+#[tauri::command]
+pub fn timer_sync_configure(
+    state: tauri::State<'_, AppState>,
+    webhook_url: String,
+    enabled: bool,
+) -> Result<timer_sync::TimerSyncStatus, String> {
+    timer_sync::configure(&state.database, &webhook_url, enabled)
+}
+
+#[tauri::command]
+pub fn timer_sync_set_enabled(
+    state: tauri::State<'_, AppState>,
+    enabled: bool,
+) -> Result<timer_sync::TimerSyncStatus, String> {
+    timer_sync::set_enabled(&state.database, enabled)?;
+    timer_sync::status(&state.database)
+}
+
+#[tauri::command]
+pub fn timer_sync_set_identity(
+    state: tauri::State<'_, AppState>,
+    discord_handle: String,
+) -> Result<timer_sync::TimerSyncStatus, String> {
+    timer_sync::set_identity(&state.database, &discord_handle)
+}
+
+#[tauri::command]
+pub fn timer_sync_oauth_begin(state: tauri::State<'_, AppState>) -> Result<String, String> {
+    timer_sync::oauth_begin(&state.database)
+}
+
+#[tauri::command]
+pub fn timer_sync_oauth_disconnect(
+    state: tauri::State<'_, AppState>,
+) -> Result<timer_sync::TimerSyncStatus, String> {
+    timer_sync::oauth_disconnect(&state.database)
+}
+
+#[tauri::command]
+pub fn timer_sync_clear(
+    state: tauri::State<'_, AppState>,
+) -> Result<timer_sync::TimerSyncStatus, String> {
+    timer_sync::clear(&state.database)
+}
+
+#[tauri::command]
+pub fn timer_sync_now(
+    state: tauri::State<'_, AppState>,
+) -> Result<timer_sync::TimerSyncStatus, String> {
+    timer_sync::sync_now(&state.database)
 }
 
 #[tauri::command]

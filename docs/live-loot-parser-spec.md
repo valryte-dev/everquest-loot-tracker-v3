@@ -317,6 +317,8 @@ An implementation should test at least these cases:
 
 ## 11. Source-of-truth implementation
 
+Guild and group item links prefer the encoded names. If the game log strips the link markers, a comma-separated loot list is accepted when each entry (optionally followed by a roll) exactly matches the bundled item catalog. Mixed chat still uses the existing name matcher; a comma, semicolon, or pipe starts a new phrase rather than extending an unknown item name. Linked Loot's active-log rescan uses the same resolver and can recover items from previously incomplete messages.
+
 This specification reflects these V3 files at release `v3.3.0`:
 
 - `src-tauri/src/domain/log_events.rs` — envelope and event regular expressions.

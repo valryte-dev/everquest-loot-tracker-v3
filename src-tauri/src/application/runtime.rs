@@ -3547,6 +3547,30 @@ fn normalize_linked_item_text(value: &str) -> String {
         .collect()
 }
 
+fn exact_linked_item_list(message: &str) -> Option<Vec<String>> {
+    if !message.contains(',') {
+        return None;
+    }
+    message
+        .split(',')
+        .map(|part| {
+            let name = part.trim();
+            let known =
+                |name| crate::infrastructure::item_icon_catalog::icon_id(None, name).is_some();
+            if known(name) {
+                return Some(name.to_owned());
+            }
+            let (name, roll) = name.rsplit_once(char::is_whitespace)?;
+            let name = name.trim_end();
+            (!roll.is_empty()
+                && roll.len() <= 3
+                && roll.bytes().all(|c| c.is_ascii_digit())
+                && known(name))
+            .then(|| name.to_owned())
+        })
+        .collect()
+}
+
 pub(crate) fn resolve_linked_items(
     connection: &rusqlite::Connection,
     message: &str,
@@ -3556,6 +3580,11 @@ pub(crate) fn resolve_linked_items(
         return Ok(encoded_items.to_vec());
     }
     let message = unquote_chat_message(message);
+    // The client sometimes strips link markers from comma-separated loot calls.
+    // Only take this fast path when every segment is a verified item name.
+    if let Some(items) = exact_linked_item_list(message) {
+        return Ok(items);
+    }
     let display_message = strip_linked_item_apostrophes(message);
     let normalized_message = normalize_linked_item_text(message);
     let mut statement = connection
@@ -3606,6 +3635,9 @@ pub(crate) fn resolve_linked_items(
                 .chars()
                 .next_back()
                 .is_some_and(char::is_whitespace)
+                && !display_message[..candidate.0]
+                    .trim_end()
+                    .ends_with([',', ';', '|'])
                 && display_message[..candidate.0]
                     .split_whitespace()
                     .next_back()
@@ -5152,6 +5184,18 @@ mod tests {
         )
         .unwrap()
         .is_empty());
+    }
+
+    #[test]
+    fn comma_separated_item_list_requires_exact_catalog_matches() {
+        assert_eq!(
+            super::exact_linked_item_list(
+                "Bracelet of Exertion, Honeyed Nectar 333, Virulent Poison 222"
+            )
+            .unwrap(),
+            ["Bracelet of Exertion", "Honeyed Nectar", "Virulent Poison"]
+        );
+        assert!(super::exact_linked_item_list("Ask about Bracelet, Honeyed Nectar 333").is_none());
     }
 
     #[test]

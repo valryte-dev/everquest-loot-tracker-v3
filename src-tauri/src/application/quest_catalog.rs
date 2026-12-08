@@ -11,6 +11,8 @@ pub struct QuestUsage {
     pub class_name: String,
     pub quest_name: String,
     pub reward_name: String,
+    pub reward_item_id: Option<i64>,
+    pub reward_icon_id: Option<i64>,
     pub slot: String,
     pub faction: String,
     pub source_url: String,
@@ -39,7 +41,7 @@ pub fn usage_index(connection: &Connection) -> Result<QuestUsageIndex, String> {
     let mut statement = connection
         .prepare(
             "SELECT c.item_id,c.item_name,e.id,e.category,e.class_name,e.quest_name,
-                    e.reward_name,e.slot,e.faction,e.source_url
+                    e.reward_name,e.slot,e.faction,e.source_url,e.reward_item_id,e.reward_icon_id
              FROM quest_catalog_components c
              JOIN quest_catalog_entries e ON e.id=c.quest_entry_id
              ORDER BY e.category,e.class_name,e.quest_name,e.id",
@@ -59,6 +61,8 @@ pub fn usage_index(connection: &Connection) -> Result<QuestUsageIndex, String> {
                     slot: row.get(7)?,
                     faction: row.get(8)?,
                     source_url: row.get(9)?,
+                    reward_item_id: row.get(10)?,
+                    reward_icon_id: row.get(11)?,
                 },
             ))
         })
@@ -136,14 +140,15 @@ mod tests {
             .execute_batch(
                 "CREATE TABLE quest_catalog_entries(
                     id INTEGER PRIMARY KEY, category TEXT, class_name TEXT, quest_name TEXT,
-                    reward_name TEXT, slot TEXT, faction TEXT, source_url TEXT
+                    reward_name TEXT, slot TEXT, faction TEXT, source_url TEXT,
+                    reward_item_id INTEGER, reward_icon_id INTEGER
                  );
                  CREATE TABLE quest_catalog_components(
                     item_id INTEGER, item_name TEXT, quest_entry_id INTEGER
                  );
                  INSERT INTO quest_catalog_entries VALUES
-                    (1,'epic','Druid','Druid Epic','Nature Walker''s Scimitar','','','https://example/epic'),
-                    (2,'plane_of_sky','Monk','Monk Test','Sky Reward','','','https://example/sky');
+                    (1,'epic','Druid','Druid Epic','Nature Walker''s Scimitar','','','https://example/epic',100,700),
+                    (2,'plane_of_sky','Monk','Monk Test','Sky Reward','','','https://example/sky',NULL,NULL);
                  INSERT INTO quest_catalog_components VALUES
                     (42,'Jade Reaver',1),
                     (NULL,'Jade Reaver',2);",
@@ -151,7 +156,10 @@ mod tests {
             .unwrap();
 
         let index = usage_index(&connection).unwrap();
-        assert_eq!(index.lookup(Some(42), "Jade Reaver").len(), 1);
+        let matches = index.lookup(Some(42), "Jade Reaver");
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].reward_item_id, Some(100));
+        assert_eq!(matches[0].reward_icon_id, Some(700));
         assert_eq!(index.lookup(None, "  jade reaver ").len(), 2);
         assert_eq!(index.lookup(None, "Unrelated Item").len(), 0);
     }
