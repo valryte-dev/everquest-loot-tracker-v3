@@ -22,6 +22,7 @@ The architecture work was delivered as additive, independently tagged checkpoint
 | pre-folder-reconcile-lock-fix-2026-09-06 | Rollback point before startup writer sequencing and runtime transaction coordination |
 | `pre-normalized-proc-catalog-2026-09-11` | Verified baseline immediately before the canonical 340-row item-to-proc catalog and broader direct-damage classification |
 | `pre-spam-ingestion-2026-11-01` | Baseline before metadata-gated backlog reconciliation, slower safety sweeps, detached-meter refresh coalescing, and pausing observed-player proc inference |
+| `pre-high-throughput-ingestion-2026-12-20` | Baseline including unreleased features, before high-throughput ingestion telemetry and benchmarking (52d9ae6). |
 
 ## Combat schema compatibility
 
