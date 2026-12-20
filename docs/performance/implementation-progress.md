@@ -125,3 +125,24 @@ Real Windows filesystem notification smoke: 21,000 lines at 2,000/sec, 75 notifi
 Extreme burst: 600,012 lines offered at 20,000/sec for 30 seconds, plus the historical scan and 308 interactive writes. Ingestion finished at approximately 58.4 seconds wall time (10,280 lines/sec), draining roughly 28 seconds after the producer. Peak sampled backlog was 19.43 MB and final backlog zero. All exact persisted oracles matched 28,572 encounters with 10,714,500 damage, 171,432 outgoing rows, and zero duplicates. Longest writer hold was 62.6 ms, interactive p95 wait 46.3 ms. Append-marker p95/p99 were 27.0/28.3 seconds during overload. This demonstrates bounded writes and loss-free burst recovery; it does **not** establish 20,000 lines/sec sustained real-time ingestion. The ten-minute 5,000/sec extreme stress case and 24-hour endurance remain open.
 
 Both opt-in source-boundary regressions were executed individually: same-path/same-size replacement observed 50 of 125 expected total damage, and restart between proc landing and melee observed zero of one expected proc. See [source generation design](source-identity-design.md). These pre-existing identity limitations require a migration/rollback policy decision before changing legacy unique indexes or the meaning of stored source paths. The next proposed implementation is shadow-first generation tracking and boundary-state recovery, with no production cutover before parity and explicit approval. Remaining verification includes true desktop/UI CPU and responsiveness with a representative raid, a 24-hour endurance run, and cross-platform CI. No changes to the primary database or running app were performed.
+
+### Schema-61 live source-generation shadow
+
+Approved condition: no performance regression. Checkpoint `pre-log-source-identity-2026-12-20` / `0ab206d`. The first additive shadow stage identifies a generation from the already-open OS file handle plus bounded beginning/end fingerprints, stores its aliases and a generation-scoped live cursor, and detects disagreement with legacy path/offset progress. The ordinary path still uses legacy event identities. `ELT_LOG_SOURCE_SHADOW=1` opts into the experiment; it is disabled by default. No per-line extra database write or full-log read is performed.
+
+The verified boundary now persists the small versioned spell attribution state and last mob; the state is restored only for matching generation/offset. State and both cursors commit together. New tests cover append, rename, same-size replacement detection (not new-generation event insertion), truncate/regrow, restart during pending proc, injected cursor rollback and fingerprint equivalence across prefix/tail boundaries. The previous default-legacy failure oracles stay ignored pending actual generation cutover. Existing histories, raw paths and indexes are unchanged. Ordinary tests: 286 Rust, 228 frontend; strict Clippy, formatting, TypeScript production build and standalone Windows build all passed (14:52:35 Mountain time).
+
+The initial shadow paired benchmarks sustained 5,000/sec but p95 ranged 44.4–52.6 ms versus 38.8–40.1 ms control. Rather than assume this overhead was acceptable, commit hashing was changed to reuse actual buffered processed bytes, avoiding a second set of file reads for ordinary batches. The final same-binary pair, each 210,000 lines, 100,000 history messages and 246 competing interactive writes:
+
+| Metric | Shadow disabled | Shadow enabled (buffered) |
+|---|---:|---:|
+| Wall throughput (lines/sec) | 5,001.64 | 5,001.61 |
+| Service throughput (lines/sec) | 7,543.9 | 7,575.8 |
+| Append-to-commit p95 | 45.6 ms | 40.4 ms |
+| Append-to-commit p99 | 67.2 ms | 66.3 ms |
+| Interactive writer wait p95 | 24.8 ms | 23.5 ms |
+| Total writer hold | 18.29 s | 18.25 s |
+| Largest writer hold | 47.4 ms | 55.9 ms |
+| Logical database bytes | 126,590,976 | 126,844,928 |
+
+Both runs had 3,750,000 damage, 60,000 outgoing damage rows, 10,000 encounters/procs/DoTs/XP/CH/loot events, zero duplicates and zero remaining bytes. The enabled registry contained one generation, zero disagreements, and the exact committed legacy cursor (14,190,000 bytes). The shadow-on real OS notification smoke also passed, 21,000 lines, 76 notifications, export observed, 197.2/207.6 ms p95/p99 including coalescing and zero final backlog. Raw initial and optimized comparisons: [source identity benchmark](source-identity-benchmark-2026-12-20.json). These runs establish no measurable sustained throughput degradation for the initial shadow stage, not an absolute zero-overhead guarantee for full rotation or a future cutover. The remaining legacy event-key collision, historical generation cursors, evidence resolver, copied-database rollback and full desktop/endurance verification are still gates. No activation or public release made.

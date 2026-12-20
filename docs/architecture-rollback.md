@@ -23,6 +23,7 @@ The architecture work was delivered as additive, independently tagged checkpoint
 | `pre-normalized-proc-catalog-2026-09-11` | Verified baseline immediately before the canonical 340-row item-to-proc catalog and broader direct-damage classification |
 | `pre-spam-ingestion-2026-11-01` | Baseline before metadata-gated backlog reconciliation, slower safety sweeps, detached-meter refresh coalescing, and pausing observed-player proc inference |
 | `pre-high-throughput-ingestion-2026-12-20` | Baseline including unreleased features, before high-throughput ingestion telemetry and benchmarking (52d9ae6). |
+| `pre-log-source-identity-2026-12-20` | Verified schema-60 throughput baseline before shadow source identity and restart state (`0ab206d`). |
 
 ## High-throughput ingestion branch checkpoints (2026-12-20)
 
@@ -44,6 +45,8 @@ See [performance progress](performance/implementation-progress.md) for validatio
 Schema 59 adds only a partial index on `proc_occurrences(dot_application_id)` for the per-DoT-tick proc membership query. It does not rewrite or remove any record. Older builds can read the same database and safely ignore the new index; keep it in place on code rollback.
 
 Schema 60 adds only a partial index on active DoT applications, keyed by source file, case-insensitive target name and source offset. This bounds target closure to the active subset without rewriting records. Older builds can safely ignore the index and it may remain on code rollback.
+
+Schema 61 adds only `log_sources` and `log_source_aliases` for opt-in live generation comparison and committed attribution context. Existing source paths, offsets and event keys remain the authoritative storage. Leave the tables in place when rolling application code back; older builds ignore them. Unset `ELT_LOG_SOURCE_SHADOW` (or set it to `0`) before starting the current executable to disable experimental runtime observation. This is not a migration of existing combat/loot records or a generation-aware event cutover.
 
 ## Combat schema compatibility
 

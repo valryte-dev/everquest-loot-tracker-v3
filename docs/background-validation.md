@@ -56,3 +56,5 @@ Optional inherited environment variables: `ELT_BENCH_ROUNDS` (default 300 encoun
 `ELT_BENCH_NOTIFY=1` additionally uses real OS file notifications and the production pending-work structure with a simulated 150 ms coalescing loop; it checks that an export notification survives adjacent log traffic. It is still a disposable backend test, not an end-to-end desktop/UI test.
 
 For a specific opt-in ingestion regression, pass its complete Rust test name with `-TestPath` in `IngestionBenchmark` mode. The two source-generation and restart oracles are intentionally ignored in regular runs until the [source identity change](performance/source-identity-design.md) is implemented; their expected results must not be weakened to match current failure behavior.
+
+Set `ELT_LOG_SOURCE_SHADOW=1` to exercise the additive live source-generation cursor and attribution checkpoint in the same production ingestion benchmark. Leave it unset or `0` for the legacy control run. The experimental path keeps legacy event keys and does not fix their reused-offset collision; normal append and restart parity are tested separately. Compare paired runs before any default activation.

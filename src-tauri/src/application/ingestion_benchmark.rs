@@ -124,7 +124,11 @@ fn failed_live_transaction_retries_pending_proc_and_ticks_exactly_once() {
     fs::write(&log, &content.as_bytes()[..split]).unwrap();
     let mut offsets = HashMap::from([(log.clone(), 0)]);
     let mut mobs = HashMap::from([(log.clone(), "Previous mob".to_owned())]);
-    process_log_internal(&database, &log, &mut offsets, &mut mobs, Some(&mut tracker)).unwrap();
+    while offsets[&log] < split as u64 {
+        let before = offsets[&log];
+        process_log_internal(&database, &log, &mut offsets, &mut mobs, Some(&mut tracker)).unwrap();
+        assert!(offsets[&log] > before);
+    }
     assert_eq!(offsets[&log], split as u64);
     let before = scalar(&db, "SELECT SUM(damage) FROM damage_events");
     fs::write(&log, content.as_bytes()).unwrap();
@@ -142,7 +146,11 @@ fn failed_live_transaction_retries_pending_proc_and_ticks_exactly_once() {
     assert_eq!(scalar(&db, "SELECT SUM(damage) FROM damage_events"), before);
     assert_eq!(scalar(&db, "SELECT COUNT(*) FROM proc_occurrences"), 0);
     db.execute_batch("DROP TRIGGER fail_live_cursor;").unwrap();
-    process_log_internal(&database, &log, &mut offsets, &mut mobs, Some(&mut tracker)).unwrap();
+    while offsets[&log] < content.len() as u64 {
+        let before = offsets[&log];
+        process_log_internal(&database, &log, &mut offsets, &mut mobs, Some(&mut tracker)).unwrap();
+        assert!(offsets[&log] > before);
+    }
     assert_eq!(offsets[&log], content.len() as u64);
     assert_eq!(scalar(&db, "SELECT SUM(damage) FROM damage_events"), 375);
     assert_eq!(
@@ -343,6 +351,116 @@ fn restart_between_landing_and_melee_preserves_pending_proc() {
 }
 
 #[test]
+fn shadow_restores_pending_proc_after_restart_and_detects_replacement() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = Database::open(directory.path().join("loot.db")).unwrap();
+    database.migrate().unwrap();
+    let log = directory.path().join("eqlog_Tester_P1999Green.txt");
+    let content = fixture(0, 1, true);
+    let split = content[..content.find("You crush a frost giant for 40").unwrap()]
+        .rfind('\n')
+        .unwrap()
+        + 1;
+    fs::write(&log, &content.as_bytes()[..split]).unwrap();
+    let mut tracker = fixture_tracker(directory.path());
+    let mut offsets = HashMap::from([(log.clone(), 0)]);
+    let mut mobs = HashMap::new();
+    while offsets[&log] < split as u64 {
+        let before = offsets[&log];
+        super::process_log_internal_mode(
+            &database,
+            &log,
+            &mut offsets,
+            &mut mobs,
+            Some(&mut tracker),
+            true,
+        )
+        .unwrap();
+        assert!(offsets[&log] > before);
+    }
+    // Start with a completely new tracker and recover only from the durable cursor.
+    drop(tracker);
+    let mut tracker =
+        DotTracker::new(SpellCatalog::open(directory.path().join("spells.db")).unwrap());
+    fs::write(&log, content.as_bytes()).unwrap();
+    let offset = super::initial_live_offset(&database, &log, content.len() as u64).unwrap();
+    assert_eq!(offset, split as u64);
+    let mut offsets = HashMap::from([(log.clone(), offset)]);
+    let mut mobs = HashMap::new();
+    let db = database.connect().unwrap();
+    let before_damage = scalar(&db, "SELECT COALESCE(SUM(damage),0) FROM damage_events");
+    db.execute_batch("CREATE TRIGGER shadow_failure BEFORE UPDATE ON live_log_cursors BEGIN SELECT RAISE(ABORT,'shadow cursor failure'); END;").unwrap();
+    assert!(super::process_log_internal_mode(
+        &database,
+        &log,
+        &mut offsets,
+        &mut mobs,
+        Some(&mut tracker),
+        true
+    )
+    .is_err());
+    assert_eq!(offsets[&log], offset);
+    assert_eq!(
+        scalar(&db, "SELECT live_offset FROM log_sources"),
+        offset as i64
+    );
+    assert_eq!(
+        scalar(&db, "SELECT COALESCE(SUM(damage),0) FROM damage_events"),
+        before_damage
+    );
+    db.execute_batch("DROP TRIGGER shadow_failure;").unwrap();
+    while offsets[&log] < content.len() as u64 {
+        let before = offsets[&log];
+        super::process_log_internal_mode(
+            &database,
+            &log,
+            &mut offsets,
+            &mut mobs,
+            Some(&mut tracker),
+            true,
+        )
+        .unwrap();
+        assert!(offsets[&log] > before);
+    }
+    assert_eq!(scalar(&db, "SELECT COUNT(*) FROM proc_occurrences"), 1);
+    assert_eq!(scalar(&db, "SELECT SUM(damage) FROM damage_events"), 375);
+    assert_eq!(scalar(&db, "SELECT COUNT(*) FROM log_sources"), 1);
+    assert_eq!(
+        scalar(&db, "SELECT MAX(live_offset) FROM log_sources"),
+        content.len() as i64
+    );
+    assert_eq!(
+        scalar(&db, "SELECT SUM(mismatch_count) FROM log_sources"),
+        0
+    );
+    fs::rename(&log, directory.path().join("eqlog_Tester_P1999Green.txt.1")).unwrap();
+    fs::write(&log, vec![b'x'; content.len()]).unwrap();
+    super::process_log_internal_mode(
+        &database,
+        &log,
+        &mut offsets,
+        &mut mobs,
+        Some(&mut tracker),
+        true,
+    )
+    .unwrap();
+    assert_eq!(scalar(&db, "SELECT COUNT(*) FROM log_sources"), 2);
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT live_offset FROM log_sources ORDER BY id DESC LIMIT 1"
+        ),
+        0
+    );
+    assert_eq!(
+        scalar(&db, "SELECT SUM(mismatch_count) FROM log_sources"),
+        1
+    );
+    // Shadow mode detects but never rewrites or reallocates existing event keys.
+    assert_eq!(scalar(&db, "SELECT SUM(damage) FROM damage_events"), 375);
+}
+
+#[test]
 #[ignore = "opt-in performance benchmark; disposable database"]
 fn mixed_live_ingestion_baseline() {
     let rounds = setting("ELT_BENCH_ROUNDS", 300, 1, 100_000);
@@ -352,6 +470,7 @@ fn mixed_live_ingestion_baseline() {
     let concurrent = std::env::var("ELT_BENCH_ASYNC").as_deref() == Ok("1");
     let contention = concurrent && std::env::var("ELT_BENCH_CONTENTION").as_deref() == Ok("1");
     let real_notifications = concurrent && std::env::var("ELT_BENCH_NOTIFY").as_deref() == Ok("1");
+    let source_shadow = crate::application::log_source_identity::enabled();
     let lines = rounds * LINES_PER_FIGHT;
     let sample = fixture(0, 1, overlap);
     let envelope_start = Instant::now();
@@ -655,6 +774,17 @@ fn mixed_live_ingestion_baseline() {
         scalar(&db, "SELECT COUNT(*) FROM damage_events"),
         outgoing_rows
     );
+    let shadow_generations = scalar(&db, "SELECT COUNT(*) FROM log_sources");
+    let shadow_mismatches = scalar(
+        &db,
+        "SELECT COALESCE(SUM(mismatch_count),0) FROM log_sources",
+    );
+    let shadow_offset = scalar(&db, "SELECT COALESCE(MAX(live_offset),0) FROM log_sources");
+    assert_eq!(shadow_generations, i64::from(source_shadow));
+    assert_eq!(shadow_mismatches, 0);
+    if source_shadow {
+        assert_eq!(shadow_offset, persisted_offset);
+    }
     waits.sort_unstable();
     let percentile = |p: usize| waits[(waits.len() * p).div_ceil(100) - 1].as_secs_f64() * 1000.0;
     interactive_waits.sort_unstable();
@@ -672,11 +802,13 @@ fn mixed_live_ingestion_baseline() {
         let rows=statement.query_map([],|row|row.get::<_,String>(3)).unwrap().collect::<Result<Vec<_>,_>>().unwrap();
         (name,rows)
     }).collect::<std::collections::BTreeMap<_,_>>();
+    let shadow_result = json!({"enabled":source_shadow,"generations":shadow_generations,"mismatches":shadow_mismatches,"offset":shadow_offset});
     println!(
         "INGESTION_BENCHMARK_JSON {}",
         json!({
             "profile": if cfg!(debug_assertions) {"debug"} else {"release"},
         "rounds":rounds,"lines":lines,"recognized":recognized,"fileBytes":file_size,"databaseBytes":database_bytes,
+            "sourceShadow":shadow_result,
             "batchRounds":batch_rounds,"offeredLinesPerSecond":offered_rate,"independentProducer":concurrent,
             "competingWriters":contention,"realNotifications":real_notifications,"exportNotificationSeen":export_notification_seen,"peakObservedBacklogBytes":peak_observed_backlog_bytes,"historicalRecords":historical_records,"interactiveWrites":interactive_waits.len(),"interactiveWriterWaitP95Ms":interactive_p95,"queryPlans":query_plans,
             "envelopeLinesPerSecond":lines as f64/envelope_seconds,

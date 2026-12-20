@@ -3118,7 +3118,25 @@ fn process_log_internal(
     path: &Path,
     offsets: &mut HashMap<PathBuf, u64>,
     last_mob: &mut HashMap<PathBuf, String>,
+    dot_tracker: Option<&mut DotTracker>,
+) -> Result<LiveChangeSet, String> {
+    process_log_internal_mode(
+        database,
+        path,
+        offsets,
+        last_mob,
+        dot_tracker,
+        super::log_source_identity::enabled(),
+    )
+}
+
+fn process_log_internal_mode(
+    database: &Database,
+    path: &Path,
+    offsets: &mut HashMap<PathBuf, u64>,
+    last_mob: &mut HashMap<PathBuf, String>,
     mut dot_tracker: Option<&mut DotTracker>,
+    shadow: bool,
 ) -> Result<LiveChangeSet, String> {
     let offset_before = offsets.get(path).copied();
     let mob_before = last_mob.get(path).cloned();
@@ -3129,6 +3147,7 @@ fn process_log_internal(
         offsets,
         last_mob,
         dot_tracker.as_deref_mut(),
+        shadow,
     );
     if result.is_err() {
         match offset_before {
@@ -3160,6 +3179,7 @@ fn process_log_batch(
     offsets: &mut HashMap<PathBuf, u64>,
     last_mob: &mut HashMap<PathBuf, String>,
     mut dot_tracker: Option<&mut DotTracker>,
+    shadow: bool,
 ) -> Result<LiveChangeSet, String> {
     let batch_started = Instant::now();
     let mut file = File::open(path).map_err(|error| error.to_string())?;
@@ -3169,6 +3189,9 @@ fn process_log_batch(
         *offset = 0
     }
     if size == *offset {
+        if shadow {
+            observe_idle_shadow(database, path, &mut file, size, *offset)?;
+        }
         return Ok(LiveChangeSet::default());
     }
     let mut line_offset = *offset;
@@ -3208,6 +3231,15 @@ fn process_log_batch(
         }
     }
     if bytes.is_empty() && oversized == 0 {
+        if shadow {
+            observe_idle_shadow(
+                database,
+                path,
+                reader.get_mut().get_mut(),
+                size,
+                line_offset,
+            )?;
+        }
         return Ok(LiveChangeSet::default());
     }
     if read_bytes == bytes.len() as u64 && line_offset + read_bytes < size {
@@ -3234,6 +3266,35 @@ fn process_log_batch(
         .transaction()
         .map_err(|error| error.to_string())?;
     let source_file = path.display().to_string();
+    let shadow_observation = if shadow {
+        let observation = super::log_source_identity::observe(
+            &transaction,
+            reader.get_mut().get_mut(),
+            &source_file,
+            &character,
+            size,
+            line_offset,
+        )?;
+        if observation.agrees(line_offset) {
+            if let Some(tracker) = dot_tracker.as_deref_mut() {
+                tracker.restore_shadow_boundary(
+                    observation.id,
+                    line_offset,
+                    observation.boundary_state.as_deref(),
+                )?;
+            }
+            if let Some(mob) = &observation.last_mob {
+                last_mob
+                    .entry(path.to_owned())
+                    .or_insert_with(|| mob.clone());
+            }
+            Some(observation)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let purged_ranges =
         load_suppressed_combat_ranges(&transaction, &source_file, line_offset as i64)?;
     let live_weapon_loadout_id = transaction
@@ -3345,6 +3406,26 @@ fn process_log_batch(
     if read_limited {
         changes.backlog = true;
     }
+    if let Some(observation) = shadow_observation {
+        let state = dot_tracker
+            .map(|tracker| tracker.save_shadow_boundary(observation.id, line_offset))
+            .transpose()?
+            .flatten();
+        super::log_source_identity::commit_boundary(
+            &transaction,
+            &observation,
+            reader.get_mut().get_mut(),
+            line_offset,
+            bytes
+                .get(..(line_offset - observation.offset) as usize)
+                .unwrap_or_default(),
+            state.as_deref(),
+            last_mob
+                .get(path)
+                .filter(|mob| mob.len() <= 4096)
+                .map(String::as_str),
+        )?;
+    }
     transaction.execute(
         "INSERT INTO live_log_cursors(source_file,byte_offset,file_size,updated_at)
          VALUES(?,?,?,CURRENT_TIMESTAMP)
@@ -3388,6 +3469,27 @@ fn process_log_batch(
         );
     }
     Ok(changes)
+}
+
+fn observe_idle_shadow(
+    database: &Database,
+    path: &Path,
+    file: &mut File,
+    size: u64,
+    legacy_offset: u64,
+) -> Result<(), String> {
+    let _guard = database.writer_guard();
+    let mut connection = database.connect().map_err(|e| e.to_string())?;
+    let transaction = connection.transaction().map_err(|e| e.to_string())?;
+    super::log_source_identity::observe(
+        &transaction,
+        file,
+        &path.display().to_string(),
+        &character_from_log(path).unwrap_or_else(|| "Unknown".into()),
+        size,
+        legacy_offset,
+    )?;
+    transaction.commit().map_err(|e| e.to_string())
 }
 
 fn offset_in_ranges(ranges: &[(i64, i64)], offset: i64) -> bool {
