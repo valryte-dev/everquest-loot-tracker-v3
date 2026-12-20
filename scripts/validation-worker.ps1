@@ -44,9 +44,10 @@ try {
     }
     if ($Mode -eq "IngestionBenchmark") {
         $env:ELT_INGESTION_METRICS = "1"
+        $benchmarkTest = if ($TestPath) { $TestPath } else { "application::runtime::ingestion_benchmark::mixed_live_ingestion_baseline" }
         Push-Location -LiteralPath (Join-Path $repoRoot "src-tauri")
         try {
-            Invoke-ValidationStep "Production ingestion benchmark" { & cargo test --release --lib application::runtime::ingestion_benchmark::mixed_live_ingestion_baseline --jobs $Jobs -- --ignored --exact --nocapture }
+            Invoke-ValidationStep "Production ingestion benchmark" { & cargo test --release --lib $benchmarkTest --jobs $Jobs -- --ignored --exact --nocapture }
         } finally {
             Pop-Location
         }
@@ -81,7 +82,7 @@ try {
     [IO.File]::WriteAllText($ResultPath, ($result | ConvertTo-Json), (New-Object System.Text.UTF8Encoding($false)))
     exit 0
 } catch {
-    Write-Error $_
+    Write-Error $_ -ErrorAction Continue
     $result = [ordered]@{ status = "failed"; mode = $Mode; jobs = $Jobs; message = $_.Exception.Message; startedAt = $startedAt.ToString("o"); finishedAt = (Get-Date).ToUniversalTime().ToString("o") }
     [IO.File]::WriteAllText($ResultPath, ($result | ConvertTo-Json), (New-Object System.Text.UTF8Encoding($false)))
     exit 1

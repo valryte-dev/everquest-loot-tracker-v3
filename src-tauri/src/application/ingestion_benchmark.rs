@@ -6,6 +6,7 @@ use crate::{
     infrastructure::{database::Database, spell_catalog::SpellCatalog},
 };
 use chrono::{Duration as ChronoDuration, NaiveDateTime};
+use notify::Watcher;
 use rusqlite::Connection;
 use serde_json::json;
 use std::{
@@ -13,7 +14,7 @@ use std::{
     fs::{self, OpenOptions},
     hint::black_box,
     io::Write,
-    sync::mpsc,
+    sync::{mpsc, Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -216,6 +217,132 @@ fn writer_append_direct_spell(log: &std::path::Path) {
 }
 
 #[test]
+fn live_batch_failures_before_first_event_midway_and_at_commit_are_atomic() {
+    // A deferred foreign key fails specifically at COMMIT, not during the
+    // cursor write. The other triggers fail before and midway through parsing.
+    let failures=[
+        "CREATE TRIGGER injected_failure BEFORE INSERT ON character_zone_history BEGIN SELECT RAISE(ABORT,'first event'); END;",
+        "CREATE TRIGGER injected_failure BEFORE INSERT ON loot_drops BEGIN SELECT RAISE(ABORT,'mid-batch event'); END;",
+        "CREATE TABLE test_commit_parent(id INTEGER PRIMARY KEY); CREATE TABLE test_commit_child(parent_id INTEGER REFERENCES test_commit_parent(id) DEFERRABLE INITIALLY DEFERRED); CREATE TRIGGER injected_failure AFTER INSERT ON live_log_cursors BEGIN INSERT INTO test_commit_child VALUES(1); END;",
+    ];
+    for failure in failures {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::open(directory.path().join("loot.db")).unwrap();
+        database.migrate().unwrap();
+        let mut tracker = fixture_tracker(directory.path());
+        let log = directory.path().join("eqlog_Tester_P1999Green.txt");
+        let content = fixture(0, 1, true);
+        fs::write(&log, content.as_bytes()).unwrap();
+        let mut offsets = HashMap::from([(log.clone(), 0)]);
+        let mut mobs = HashMap::from([(log.clone(), "Prior mob".to_owned())]);
+        let db = database.connect().unwrap();
+        db.execute_batch(failure).unwrap();
+        let tables = [
+            "damage_events",
+            "damage_encounters",
+            "dot_applications",
+            "proc_occurrences",
+            "loot_drops",
+            "live_log_cursors",
+        ];
+        // A slow debug worker may hit the time budget before the injected
+        // statement. Verify the actual failed transaction, including any
+        // earlier successful chunks, rather than assuming one giant batch.
+        loop {
+            let before_offset = offsets[&log];
+            let before_mob = mobs[&log].clone();
+            let count = |table| scalar(&db, &format!("SELECT COUNT(*) FROM {table}"));
+            let before_counts = tables.map(count);
+            let before_damage = scalar(&db, "SELECT COALESCE(SUM(damage),0) FROM damage_events");
+            if process_log_internal(&database, &log, &mut offsets, &mut mobs, Some(&mut tracker))
+                .is_err()
+            {
+                assert_eq!(offsets[&log], before_offset);
+                assert_eq!(mobs[&log], before_mob);
+                assert_eq!(tables.map(count), before_counts, "{failure}");
+                assert_eq!(
+                    scalar(&db, "SELECT COALESCE(SUM(damage),0) FROM damage_events"),
+                    before_damage
+                );
+                break;
+            }
+            assert!(
+                offsets[&log] > before_offset && offsets[&log] < content.len() as u64,
+                "injection not reached: {failure}"
+            );
+        }
+        db.execute_batch("DROP TRIGGER injected_failure;").unwrap();
+        while offsets[&log] < content.len() as u64 {
+            let before_offset = offsets[&log];
+            process_log_internal(&database, &log, &mut offsets, &mut mobs, Some(&mut tracker))
+                .unwrap();
+            assert!(offsets[&log] > before_offset);
+        }
+        assert_eq!(offsets[&log], content.len() as u64);
+        assert_eq!(scalar(&db, "SELECT SUM(damage) FROM damage_events"), 375);
+        assert_eq!(scalar(&db, "SELECT COUNT(*) FROM proc_occurrences"), 1);
+        assert_eq!(scalar(&db, "SELECT COUNT(*) FROM loot_drops"), 1);
+    }
+}
+
+#[test]
+#[ignore = "generation-aware source identity is required before this oracle can pass"]
+fn replaced_log_at_same_path_and_size_is_not_the_same_source() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = Database::open(directory.path().join("loot.db")).unwrap();
+    database.migrate().unwrap();
+    let log = directory.path().join("eqlog_Tester_P1999Green.txt");
+    let rotated = directory.path().join("eqlog_Tester_P1999Green.txt.1");
+    let first = b"[Sat Sep 05 10:00:00 2026] You crush a frost giant for 50 points of damage.\n";
+    let second = b"[Sat Sep 05 10:00:01 2026] You crush a frost giant for 75 points of damage.\n";
+    assert_eq!(first.len(), second.len());
+    fs::write(&log, first).unwrap();
+    let mut offsets = HashMap::from([(log.clone(), 0)]);
+    let mut mobs = HashMap::new();
+    process_log_internal(&database, &log, &mut offsets, &mut mobs, None).unwrap();
+    fs::rename(&log, &rotated).unwrap();
+    fs::write(&log, second).unwrap();
+    process_log_internal(&database, &log, &mut offsets, &mut mobs, None).unwrap();
+    assert_eq!(
+        scalar(
+            &database.connect().unwrap(),
+            "SELECT SUM(damage) FROM damage_events"
+        ),
+        125
+    );
+}
+
+#[test]
+#[ignore = "persisted or reconstructed attribution boundary state is required before this oracle can pass"]
+fn restart_between_landing_and_melee_preserves_pending_proc() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = Database::open(directory.path().join("loot.db")).unwrap();
+    database.migrate().unwrap();
+    let log = directory.path().join("eqlog_Tester_P1999Green.txt");
+    let content = fixture(0, 1, true);
+    let split = content[..content.find("You crush a frost giant for 40").unwrap()]
+        .rfind('\n')
+        .unwrap()
+        + 1;
+    fs::write(&log, &content.as_bytes()[..split]).unwrap();
+    let mut tracker = fixture_tracker(directory.path());
+    let mut offsets = HashMap::from([(log.clone(), 0)]);
+    let mut mobs = HashMap::new();
+    process_log_internal(&database, &log, &mut offsets, &mut mobs, Some(&mut tracker)).unwrap();
+    drop(tracker);
+    let mut tracker =
+        DotTracker::new(SpellCatalog::open(directory.path().join("spells.db")).unwrap());
+    fs::write(&log, content.as_bytes()).unwrap();
+    let offset = super::initial_live_offset(&database, &log, content.len() as u64).unwrap();
+    let mut offsets = HashMap::from([(log.clone(), offset)]);
+    let mut mobs = HashMap::new();
+    process_log_internal(&database, &log, &mut offsets, &mut mobs, Some(&mut tracker)).unwrap();
+    let db = database.connect().unwrap();
+    assert_eq!(scalar(&db, "SELECT COUNT(*) FROM proc_occurrences"), 1);
+    assert_eq!(scalar(&db, "SELECT SUM(damage) FROM damage_events"), 375);
+}
+
+#[test]
 #[ignore = "opt-in performance benchmark; disposable database"]
 fn mixed_live_ingestion_baseline() {
     let rounds = setting("ELT_BENCH_ROUNDS", 300, 1, 100_000);
@@ -223,6 +350,8 @@ fn mixed_live_ingestion_baseline() {
     let offered_rate = setting("ELT_BENCH_RATE", 0, 0, 20_000);
     let overlap = std::env::var("ELT_BENCH_OVERLAP").as_deref() == Ok("1");
     let concurrent = std::env::var("ELT_BENCH_ASYNC").as_deref() == Ok("1");
+    let contention = concurrent && std::env::var("ELT_BENCH_CONTENTION").as_deref() == Ok("1");
+    let real_notifications = concurrent && std::env::var("ELT_BENCH_NOTIFY").as_deref() == Ok("1");
     let lines = rounds * LINES_PER_FIGHT;
     let sample = fixture(0, 1, overlap);
     let envelope_start = Instant::now();
@@ -247,20 +376,69 @@ fn mixed_live_ingestion_baseline() {
     let database = Database::open(directory.path().join("loot.db")).unwrap();
     database.migrate().unwrap();
     let mut tracker = fixture_tracker(directory.path());
-    let log = directory.path().join("eqlog_Tester_P1999Green.txt");
+    let log_folder = directory.path().join("logs");
+    fs::create_dir(&log_folder).unwrap();
+    let log = log_folder.join("eqlog_Tester_P1999Green.txt");
     fs::write(&log, []).unwrap();
     let mut writer = OpenOptions::new().append(true).open(&log).unwrap();
     let mut offsets = HashMap::from([(log.clone(), 0)]);
     let mut last_mob = HashMap::new();
+    let history_log = directory.path().join("eqlog_HistoryFixture_P1999Green.txt");
+    const HISTORY_LINES: usize = 100_000;
+    if contention {
+        fs::write(
+            &history_log,
+            "[Sat Sep 05 10:00:00 2026] You have entered Old Sebilis.\n".repeat(HISTORY_LINES),
+        )
+        .unwrap();
+    }
+    let (wake_tx, wake_rx) = super::coalescing_watch_channel();
+    let pending = Arc::new(Mutex::new(super::PendingWatchWork::default()));
+    let _watcher = if real_notifications {
+        let callback_pending = Arc::clone(&pending);
+        let mut watcher =
+            notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+                callback_pending.lock().unwrap().observe(event);
+                let wake = wake_tx.try_send(());
+                ingestion_metrics::notification(matches!(wake, Err(mpsc::TrySendError::Full(_))));
+            })
+            .unwrap();
+        watcher
+            .watch(&log_folder, notify::RecursiveMode::NonRecursive)
+            .unwrap();
+        Some(watcher)
+    } else {
+        None
+    };
     let initial_metrics = ingestion_metrics::snapshot();
     let start = Instant::now();
     let mut service = Duration::ZERO;
     let mut waits = Vec::new();
+    let mut interactive_waits = Vec::new();
+    let mut historical_records = 0;
+    let mut peak_observed_backlog_bytes = 0_u64;
+    let mut export_notification_seen = false;
     if concurrent {
         // An independent producer keeps appending even when the consumer is
         // busy. Markers record the instant each append was fully available.
         std::thread::scope(|scope| {
+            let (stop_tx, stop_rx) = mpsc::channel::<()>();
+            let interactive_database = &database;
+            let interactive = contention.then(||scope.spawn(move || {
+                let mut waits=Vec::new();
+                while matches!(stop_rx.recv_timeout(Duration::from_millis(150)),Err(mpsc::RecvTimeoutError::Timeout)) {
+                    let waiting=Instant::now();
+                    let _guard=interactive_database.writer_guard();
+                    waits.push(waiting.elapsed());
+                    interactive_database.connect().unwrap().execute("INSERT INTO app_settings(key,value) VALUES('benchmark_interactive','1') ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1",[]).unwrap();
+                }
+                waits
+            }));
+            let historical = contention.then(|| {
+                scope.spawn(|| super::scan_history_file(&database, &history_log).unwrap())
+            });
             let (tx, rx) = mpsc::channel();
+            let export_fixture = log_folder.join("Tester-Inventory.txt");
             scope.spawn(move || {
                 let mut end = 0_u64;
                 for first in (0..rounds).step_by(batch_rounds) {
@@ -276,6 +454,9 @@ fn mixed_live_ingestion_baseline() {
                     let content = fixture(first, count, overlap);
                     writer.write_all(content.as_bytes()).unwrap();
                     writer.flush().unwrap();
+                    if real_notifications && first == 0 {
+                        fs::write(&export_fixture, b"benchmark notification only\n").unwrap();
+                    }
                     end += content.len() as u64;
                     if tx.send((end, Instant::now())).is_err() {
                         return;
@@ -284,21 +465,49 @@ fn mixed_live_ingestion_baseline() {
             });
             let mut markers = VecDeque::new();
             let mut disconnected = false;
+            let mut last_progress = Instant::now();
+            let mut backlog = false;
             loop {
-                if markers.is_empty() && !disconnected {
+                if !real_notifications && markers.is_empty() && !disconnected {
                     match rx.recv() {
                         Ok(marker) => markers.push_back(marker),
                         Err(_) => disconnected = true,
                     }
                 }
-                while let Ok(marker) = rx.try_recv() {
-                    markers.push_back(marker);
+                loop {
+                    match rx.try_recv() {
+                        Ok(marker) => markers.push_back(marker),
+                        Err(mpsc::TryRecvError::Empty) => break,
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            disconnected = true;
+                            break;
+                        }
+                    }
                 }
                 if markers.is_empty() && disconnected {
                     break;
                 }
+                if real_notifications && !backlog {
+                    if wake_rx.recv_timeout(Duration::from_secs(2)).is_ok() {
+                        std::thread::sleep(Duration::from_millis(150));
+                    }
+                    let _ = wake_rx.try_recv();
+                    let work = std::mem::take(&mut *pending.lock().unwrap());
+                    export_notification_seen |= work.exports;
+                    // Markers are for timing only, not wakeup. A write may have
+                    // completed during the notification's coalescing delay.
+                    while let Ok(marker) = rx.try_recv() {
+                        markers.push_back(marker);
+                    }
+                }
+                peak_observed_backlog_bytes = peak_observed_backlog_bytes.max(
+                    fs::metadata(&log)
+                        .unwrap()
+                        .len()
+                        .saturating_sub(offsets[&log]),
+                );
                 let processing = Instant::now();
-                process_log_internal(
+                let changes = process_log_internal(
                     &database,
                     &log,
                     &mut offsets,
@@ -306,6 +515,7 @@ fn mixed_live_ingestion_baseline() {
                     Some(&mut tracker),
                 )
                 .unwrap();
+                backlog = changes.backlog;
                 let committed = Instant::now();
                 service += committed.duration_since(processing);
                 while markers
@@ -315,6 +525,25 @@ fn mixed_live_ingestion_baseline() {
                     let (_, available) = markers.pop_front().unwrap();
                     waits.push(committed.saturating_duration_since(available));
                 }
+                if last_progress.elapsed() >= Duration::from_secs(30) {
+                    println!("INGESTION_BENCHMARK_PROGRESS committed_append_batches={} total_append_batches={} committed_bytes={} elapsed_seconds={:.1}",waits.len(),rounds.div_ceil(batch_rounds),offsets[&log],start.elapsed().as_secs_f64());
+                    last_progress = Instant::now();
+                }
+            }
+            let _ = stop_tx.send(());
+            if let Some(worker) = interactive {
+                interactive_waits = worker.join().unwrap();
+            }
+            if let Some(worker) = historical {
+                historical_records = worker.join().unwrap();
+                assert_eq!(historical_records, HISTORY_LINES);
+            }
+            if real_notifications {
+                export_notification_seen |= pending.lock().unwrap().exports;
+                assert!(
+                    export_notification_seen,
+                    "real export notification was not observed"
+                );
             }
         });
     } else {
@@ -330,6 +559,12 @@ fn mixed_live_ingestion_baseline() {
             let content = fixture(first, count, overlap);
             writer.write_all(content.as_bytes()).unwrap();
             writer.flush().unwrap();
+            peak_observed_backlog_bytes = peak_observed_backlog_bytes.max(
+                fs::metadata(&log)
+                    .unwrap()
+                    .len()
+                    .saturating_sub(offsets[&log]),
+            );
             let available = Instant::now();
             let mut changed = false;
             loop {
@@ -422,12 +657,28 @@ fn mixed_live_ingestion_baseline() {
     );
     waits.sort_unstable();
     let percentile = |p: usize| waits[(waits.len() * p).div_ceil(100) - 1].as_secs_f64() * 1000.0;
+    interactive_waits.sort_unstable();
+    let interactive_p95 = (!interactive_waits.is_empty()).then(|| {
+        interactive_waits[(interactive_waits.len() * 95).div_ceil(100) - 1].as_secs_f64() * 1000.0
+    });
+    let query_plans = [
+        ("activeEncounter","EXPLAIN QUERY PLAN SELECT id,last_damage_at FROM damage_encounters WHERE source_file='fixture' AND character_name='Tester' COLLATE NOCASE AND mob_name='a frost giant' COLLATE NOCASE AND outcome='active' ORDER BY last_source_offset DESC LIMIT 1"),
+        ("localSpellAttribution","EXPLAIN QUERY PLAN SELECT spell_name,source_kind FROM combat_spell_activity WHERE source_file='fixture' AND target_name='a frost giant' COLLATE NOCASE AND caster_name='Tester' COLLATE NOCASE AND happened_at BETWEEN '2026-09-05 10:00:00' AND '2026-09-05 10:00:06' AND source_kind IN ('direct','item_click','proc') ORDER BY happened_at DESC,id DESC LIMIT 1"),
+        ("dueDots","EXPLAIN QUERY PLAN SELECT id FROM dot_applications WHERE status='active' AND inference_enabled=1 AND landed_at<='2026-09-05 10:00:06'"),
+        ("procDotLookup","EXPLAIN QUERY PLAN SELECT CASE WHEN EXISTS(SELECT 1 FROM proc_occurrences WHERE dot_application_id=123) THEN 125 ELSE 0 END"),
+        ("finishTarget","EXPLAIN QUERY PLAN UPDATE dot_applications SET status='slain',ended_at='2026-09-05 10:00:06' WHERE source_file='fixture' AND target_name='Target' COLLATE NOCASE AND status='active' AND source_offset<=123"),
+    ].into_iter().map(|(name,sql)| {
+        let mut statement=db.prepare(sql).unwrap();
+        let rows=statement.query_map([],|row|row.get::<_,String>(3)).unwrap().collect::<Result<Vec<_>,_>>().unwrap();
+        (name,rows)
+    }).collect::<std::collections::BTreeMap<_,_>>();
     println!(
         "INGESTION_BENCHMARK_JSON {}",
         json!({
             "profile": if cfg!(debug_assertions) {"debug"} else {"release"},
         "rounds":rounds,"lines":lines,"recognized":recognized,"fileBytes":file_size,"databaseBytes":database_bytes,
             "batchRounds":batch_rounds,"offeredLinesPerSecond":offered_rate,"independentProducer":concurrent,
+            "competingWriters":contention,"realNotifications":real_notifications,"exportNotificationSeen":export_notification_seen,"peakObservedBacklogBytes":peak_observed_backlog_bytes,"historicalRecords":historical_records,"interactiveWrites":interactive_waits.len(),"interactiveWriterWaitP95Ms":interactive_p95,"queryPlans":query_plans,
             "envelopeLinesPerSecond":lines as f64/envelope_seconds,
             "parserLinesPerSecond":lines as f64/parser_seconds,
             "serviceLinesPerSecond":lines as f64/service.as_secs_f64(),

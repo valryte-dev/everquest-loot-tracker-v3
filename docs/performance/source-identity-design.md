@@ -9,6 +9,13 @@ The bounded reader and transaction changes preserve the existing source-file/byt
 - Replay and proc evidence expect a real filesystem path in `source_file`. Appending an opaque generation suffix to that column would break those consumers and rollback builds unless all readers understand a new resolver.
 - In-memory spell attribution is rollback-safe within a process, but a process restart between a landing and its confirming attack also needs a persisted/reconstructible boundary state.
 
+Two opt-in release regression tests now reproduce these failures using disposable databases on the schema-60 checkpoint:
+
+- `replaced_log_at_same_path_and_size_is_not_the_same_source`: ingest a 50-point hit, rename the file, and create a new same-length file at the original path with a 75-point hit. Expected 125 damage, observed 50 (the new source never advances).
+- `restart_between_landing_and_melee_preserves_pending_proc`: commit a spell landing, recreate the tracker from the persisted cursor and append the confirming attack. Expected one proc occurrence, observed zero.
+
+Both remain ignored in ordinary regression runs until their underlying behavior is fixed. They are not throughput failures or regressions introduced by index migrations. Run them individually using the ingestion benchmark launcher and `-TestPath` as documented in [background validation](../background-validation.md).
+
 ## Recommended design
 
 1. Introduce an additive `log_sources` registry with an immutable generation identifier, observed physical file identity, character/server, current path, and prior path aliases. Use platform file identity where available; validate it with a bounded content checkpoint and distinguish rename, append, truncation and replacement.
