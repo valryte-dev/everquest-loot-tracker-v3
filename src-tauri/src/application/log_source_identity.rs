@@ -40,7 +40,7 @@ pub(super) fn with_shadow_for_test<T>(action: impl FnOnce() -> T) -> T {
 }
 
 #[cfg(windows)]
-fn physical_key(file: &File) -> io::Result<String> {
+pub(super) fn physical_key(file: &File) -> io::Result<String> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
@@ -63,21 +63,21 @@ fn physical_key(file: &File) -> io::Result<String> {
 }
 
 #[cfg(unix)]
-fn physical_key(file: &File) -> io::Result<String> {
+pub(super) fn physical_key(file: &File) -> io::Result<String> {
     use std::os::unix::fs::MetadataExt;
     let info = file.metadata()?;
     Ok(format!("unix:{}:{}", info.dev(), info.ino()))
 }
 
 #[cfg(not(any(windows, unix)))]
-fn physical_key(_file: &File) -> io::Result<String> {
+pub(super) fn physical_key(_file: &File) -> io::Result<String> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "file identity unavailable",
     ))
 }
 
-fn checkpoint(file: &mut File, offset: u64) -> io::Result<(Vec<u8>, Vec<u8>)> {
+pub(super) fn checkpoint(file: &mut File, offset: u64) -> io::Result<(Vec<u8>, Vec<u8>)> {
     let length = offset.min(CHECKPOINT_BYTES as u64) as usize;
     let mut sample = [0; CHECKPOINT_BYTES];
     let mut hash = Sha256::new();

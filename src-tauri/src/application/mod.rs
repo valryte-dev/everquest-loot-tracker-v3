@@ -13,6 +13,7 @@ mod experience_tracking;
 mod friends_sync;
 mod ingestion_metrics;
 mod log_batch;
+mod log_source_evidence;
 mod log_source_identity;
 mod map_tracking;
 mod model_pack;

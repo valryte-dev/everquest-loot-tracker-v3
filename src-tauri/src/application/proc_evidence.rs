@@ -2,10 +2,13 @@ use rusqlite::OptionalExtension;
 use serde::Serialize;
 use std::{
     fs::File,
-    io::{BufRead, BufReader, Seek, SeekFrom},
-    path::Path,
+    io::{BufReader, Seek, SeekFrom},
 };
 
+use super::{
+    log_batch::read_complete_record,
+    log_source_evidence::{Anchor, Resolver},
+};
 use crate::infrastructure::database::Database;
 
 const EVIDENCE_LOOKBACK_BYTES: i64 = 64 * 1024;
@@ -54,6 +57,7 @@ struct StoredOccurrence {
     source_file: String,
     landing_source_offset: i64,
     attribution_source_offset: i64,
+    confirmation_raw: Option<String>,
 }
 
 pub fn load(
@@ -82,13 +86,15 @@ pub fn load(
         .prepare(
             "SELECT p.id,p.spell_name,p.target_name,p.caster_name,p.happened_at,
                     p.direct_damage,a.source_name,p.source_file,
-                    p.landing_source_offset,p.attribution_source_offset
+                    p.landing_source_offset,p.attribution_source_offset,d.raw_line
              FROM proc_occurrences p
              LEFT JOIN combat_spell_activity a
                ON a.encounter_id=p.encounter_id
               AND a.source_file=p.source_file
               AND a.landing_source_offset=p.landing_source_offset
               AND a.spell_name=p.spell_name COLLATE NOCASE
+             LEFT JOIN damage_events d ON d.encounter_id=p.encounter_id
+              AND d.source_file=p.source_file AND d.source_offset=p.attribution_source_offset
              WHERE p.encounter_id=? AND p.caster_name=? COLLATE NOCASE
              ORDER BY p.happened_at,p.id
              LIMIT 1000",
@@ -107,6 +113,7 @@ pub fn load(
                 source_file: row.get(7)?,
                 landing_source_offset: row.get(8)?,
                 attribution_source_offset: row.get(9)?,
+                confirmation_raw: row.get(10)?,
             })
         })
         .map_err(|error| error.to_string())?
@@ -115,13 +122,39 @@ pub fn load(
     drop(statement);
 
     let mut occurrences = Vec::with_capacity(stored.len());
+    let mut resolver = Resolver::new(&connection);
     for occurrence in stored {
-        let mut messages = capture_log_evidence(
-            Path::new(&occurrence.source_file),
-            occurrence.landing_source_offset,
-            occurrence.attribution_source_offset,
-        )
-        .unwrap_or_default();
+        let mut anchors = vec![Anchor::TimestampTarget {
+            offset: occurrence.landing_source_offset,
+            happened_at: &occurrence.happened_at,
+            target: &occurrence.target_name,
+        }];
+        if let Some(raw) = &occurrence.confirmation_raw {
+            anchors.push(Anchor::Exact {
+                offset: occurrence.attribution_source_offset,
+                raw,
+            });
+        }
+        let mut messages = resolver
+            .resolve(&occurrence.source_file, &anchors)?
+            .and_then(|file| {
+                capture_log_evidence_file(
+                    file,
+                    occurrence.landing_source_offset,
+                    occurrence.attribution_source_offset,
+                )
+                .ok()
+            })
+            .unwrap_or_default();
+        if !messages
+            .iter()
+            .any(|m| m.source_offset == occurrence.landing_source_offset)
+            || !messages
+                .iter()
+                .any(|m| m.source_offset == occurrence.attribution_source_offset)
+        {
+            messages.clear();
+        }
         let evidence_source = if messages.is_empty() {
             messages = retained_evidence(
                 &connection,
@@ -160,47 +193,59 @@ pub fn load(
     })
 }
 
+#[cfg(test)]
 fn capture_log_evidence(
-    path: &Path,
+    path: &std::path::Path,
     landing_offset: i64,
     attribution_offset: i64,
 ) -> Result<Vec<ProcEvidenceMessage>, String> {
-    if !path.is_file() {
-        return Ok(Vec::new());
-    }
+    let file = File::open(path).map_err(|error| error.to_string())?;
+    capture_log_evidence_file(file, landing_offset, attribution_offset)
+}
+
+fn capture_log_evidence_file(
+    mut file: File,
+    landing_offset: i64,
+    attribution_offset: i64,
+) -> Result<Vec<ProcEvidenceMessage>, String> {
     let lower = landing_offset.min(attribution_offset).max(0);
     let upper = landing_offset.max(attribution_offset).max(0);
     let seek_offset = lower.saturating_sub(EVIDENCE_LOOKBACK_BYTES).max(0) as u64;
-    let mut file = File::open(path).map_err(|error| error.to_string())?;
     file.seek(SeekFrom::Start(seek_offset))
         .map_err(|error| error.to_string())?;
     let mut reader = BufReader::new(file);
     let mut offset = seek_offset as i64;
     if seek_offset > 0 {
         let mut partial = Vec::new();
-        offset += reader
-            .read_until(b'\n', &mut partial)
-            .map_err(|error| error.to_string())? as i64;
+        let Some(record) =
+            read_complete_record(&mut reader, &mut partial).map_err(|e| e.to_string())?
+        else {
+            return Ok(Vec::new());
+        };
+        offset += record.bytes as i64;
     }
     let mut previous: Option<(i64, String)> = None;
     let mut selected = Vec::new();
     loop {
         let mut bytes = Vec::new();
-        let read = reader
-            .read_until(b'\n', &mut bytes)
-            .map_err(|error| error.to_string())?;
-        if read == 0 {
+        let Some(record) =
+            read_complete_record(&mut reader, &mut bytes).map_err(|e| e.to_string())?
+        else {
             break;
-        }
+        };
         let line_offset = offset;
-        offset += read as i64;
+        offset += record.bytes as i64;
         while bytes
             .last()
             .is_some_and(|byte| *byte == b'\n' || *byte == b'\r')
         {
             bytes.pop();
         }
-        let line = String::from_utf8_lossy(&bytes).into_owned();
+        let line = if record.oversized {
+            format!("[Oversized log record: {} bytes]", record.bytes)
+        } else {
+            String::from_utf8_lossy(&bytes).into_owned()
+        };
         if line_offset < lower {
             previous = Some((line_offset, line));
             continue;
@@ -292,6 +337,7 @@ mod tests {
     use super::{capture_log_evidence, load};
     use crate::infrastructure::database::Database;
     use rusqlite::params;
+    use std::fs::File;
 
     #[test]
     fn proc_evidence_returns_the_landing_and_attack_messages_from_the_source_log() {
@@ -333,5 +379,69 @@ mod tests {
         assert_eq!(messages[2].role, "confirmation");
         assert!(messages[0].raw_line.contains("non-melee for 120"));
         assert!(messages[2].raw_line.contains("but miss"));
+
+        // Register the old file, then observe the same generation under its
+        // rotated alias and an unrelated replacement under the original path.
+        let mut connection = database.connect().unwrap();
+        let tx = connection.transaction().unwrap();
+        let mut file = File::open(&log).unwrap();
+        let source = log.display().to_string();
+        let generation = super::super::log_source_identity::observe(
+            &tx,
+            &mut file,
+            &source,
+            "Test",
+            text.len() as u64,
+            0,
+        )
+        .unwrap();
+        super::super::log_source_identity::commit_boundary(
+            &tx,
+            &generation,
+            &mut file,
+            text.len() as u64,
+            text.as_bytes(),
+            None,
+            None,
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        drop(file);
+        let rotated = log.with_extension("txt.1");
+        std::fs::rename(&log, &rotated).unwrap();
+        std::fs::write(&log, vec![b'x'; text.len()]).unwrap();
+        let tx = connection.transaction().unwrap();
+        let mut old = File::open(&rotated).unwrap();
+        let alias = super::super::log_source_identity::observe(
+            &tx,
+            &mut old,
+            &rotated.display().to_string(),
+            "Test",
+            text.len() as u64,
+            0,
+        )
+        .unwrap();
+        assert_eq!(alias.id, generation.id);
+        let mut new = File::open(&log).unwrap();
+        let replacement = super::super::log_source_identity::observe(
+            &tx,
+            &mut new,
+            &source,
+            "Test",
+            text.len() as u64,
+            text.len() as u64,
+        )
+        .unwrap();
+        assert_ne!(replacement.id, generation.id);
+        tx.commit().unwrap();
+        drop(connection);
+        let report = load(&database, encounter_id, "test").unwrap();
+        assert_eq!(report.occurrences[0].evidence_source, "source-log");
+        assert!(report.occurrences[0].messages[1]
+            .raw_line
+            .contains("one hundred blows"));
+        assert!(report.occurrences[0].messages[2]
+            .raw_line
+            .contains("but miss"));
     }
 }
