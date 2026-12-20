@@ -26,7 +26,7 @@ The architecture work was delivered as additive, independently tagged checkpoint
 
 ## High-throughput ingestion branch checkpoints (2026-12-20)
 
-All of these changes preserve schema 58; no data migrations or retention changes are required. Reverting application code does not revert or delete user records. A confirmed proc can now link its `proc_occurrences.damage_event_id` to an existing original damage event instead of a synthetic `proc://` row. The old build can still read the damage amount and proc summary, but the old detailed source label does not recognize that linked original event as a proc.
+The initial changes preserve schema 58; subsequent migrations 59 and 60 only add indexes. No data rewrites or retention changes are required. Reverting application code does not revert or delete user records. A confirmed proc can now link its `proc_occurrences.damage_event_id` to an existing original damage event instead of a synthetic `proc://` row. The old build can still read the damage amount and proc summary, but the old detailed source label does not recognize that linked original event as a proc.
 
 | Commit | Purpose |
 | --- | --- |
@@ -37,10 +37,13 @@ All of these changes preserve schema 58; no data migrations or retention changes
 | `8f9875d` | Compact live meter snapshots and coalesced chart requests |
 | `b831502` | Shared parsed envelopes, prepared statements, coordinated service writes |
 | `a4424bd` | Session-local diagnostics UI and measured stress results; standalone Windows build verified |
+| `b3519bb` | Schema 59 partial index for inferred DoT proc membership |
 
 See [performance progress](performance/implementation-progress.md) for validation and [source identity design](performance/source-identity-design.md) for the remaining generation/rotation compatibility gate.
 
 Schema 59 adds only a partial index on `proc_occurrences(dot_application_id)` for the per-DoT-tick proc membership query. It does not rewrite or remove any record. Older builds can read the same database and safely ignore the new index; keep it in place on code rollback.
+
+Schema 60 adds only a partial index on active DoT applications, keyed by source file, case-insensitive target name and source offset. This bounds target closure to the active subset without rewriting records. Older builds can safely ignore the index and it may remain on code rollback.
 
 ## Combat schema compatibility
 

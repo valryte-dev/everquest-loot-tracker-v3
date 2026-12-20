@@ -96,6 +96,8 @@ const TIMER_SYNC_OUTBOX_MIGRATION: &str = include_str!("../migrations/057_timer_
 const QUAKE_OBSERVATIONS_MIGRATION: &str = include_str!("../migrations/058_quake_observations.sql");
 const PROC_DOT_LOOKUP_INDEX_MIGRATION: &str =
     include_str!("../migrations/059_proc_dot_lookup_index.sql");
+const ACTIVE_DOT_TARGET_INDEX_MIGRATION: &str =
+    include_str!("../migrations/060_active_dot_target_index.sql");
 
 #[derive(Debug, Error)]
 pub enum DatabaseError {
@@ -428,6 +430,9 @@ impl Database {
         if schema_version < 59 {
             transaction.execute_batch(PROC_DOT_LOOKUP_INDEX_MIGRATION)?;
         }
+        if schema_version < 60 {
+            transaction.execute_batch(ACTIVE_DOT_TARGET_INDEX_MIGRATION)?;
+        }
         super::proc_catalog::reconcile(&transaction)?;
         super::quest_catalog::reconcile(&transaction)?;
         super::spell_research_catalog::reconcile(&transaction)?;
@@ -479,7 +484,7 @@ mod tests {
     fn live_combat_lookup_uses_the_partial_active_encounter_index() {
         let directory = tempfile::tempdir().unwrap();
         let database = Database::open(directory.path().join("loot-tracker.db")).unwrap();
-        assert_eq!(database.migrate().unwrap(), 59);
+        assert_eq!(database.migrate().unwrap(), 60);
         let connection = database.connect().unwrap();
         let plan = connection
             .prepare(
@@ -507,7 +512,7 @@ mod tests {
     fn live_spell_attribution_uses_the_large_database_index() {
         let directory = tempfile::tempdir().unwrap();
         let database = Database::open(directory.path().join("loot-tracker.db")).unwrap();
-        assert_eq!(database.migrate().unwrap(), 59);
+        assert_eq!(database.migrate().unwrap(), 60);
         let connection = database.connect().unwrap();
         let plan = connection
             .prepare(
@@ -546,7 +551,7 @@ mod tests {
         database.migrate().unwrap();
         let connection = database.connect().unwrap();
         // Model a populated schema-58 database in this disposable fixture.
-        connection.execute_batch("DROP INDEX idx_proc_occurrences_dot_application; DELETE FROM schema_migrations WHERE version=59;
+        connection.execute_batch("DROP INDEX idx_proc_occurrences_dot_application; DROP INDEX idx_dot_applications_live_target; DELETE FROM schema_migrations WHERE version>=59;
             INSERT INTO damage_encounters(id,character_name,mob_name,started_at,last_damage_at,source_file,first_source_offset,last_source_offset) VALUES(1,'Tester','Target','2026-09-05 10:00:00','2026-09-05 10:00:00','fixture',0,1);
             INSERT INTO dot_applications(id,encounter_id,spell_name,target_name,landed_at,expires_at,damage_per_tick,total_ticks,source_file,source_offset) VALUES(1,1,'Dawncall','Target','2026-09-05 10:00:00','2026-09-05 10:00:36',125,6,'fixture',1);
             INSERT INTO proc_occurrences(encounter_id,dot_application_id,spell_name,target_name,caster_name,happened_at,source_file,landing_source_offset,attribution_source_offset) VALUES(1,1,'Dawncall','Target','Tester','2026-09-05 10:00:00','fixture',1,2);").unwrap();
@@ -559,8 +564,8 @@ mod tests {
         };
         assert!(plan(&connection).contains("SCAN proc_occurrences"));
         drop(connection);
-        assert_eq!(database.migrate().unwrap(), 59);
-        assert_eq!(database.migrate().unwrap(), 59);
+        assert_eq!(database.migrate().unwrap(), 60);
+        assert_eq!(database.migrate().unwrap(), 60);
         let connection = database.connect().unwrap();
         assert!(plan(&connection).contains("idx_proc_occurrences_dot_application"));
         assert_eq!(
@@ -576,11 +581,71 @@ mod tests {
     }
 
     #[test]
+    fn active_dot_target_index_upgrade_avoids_historical_offset_scan() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::open(directory.path().join("loot-tracker.db")).unwrap();
+        database.migrate().unwrap();
+        let connection = database.connect().unwrap();
+        connection.execute_batch("DROP INDEX idx_dot_applications_live_target; DELETE FROM schema_migrations WHERE version=60;
+            INSERT INTO damage_encounters(id,character_name,mob_name,started_at,last_damage_at,source_file,first_source_offset,last_source_offset) VALUES(1,'Tester','Target','2026-09-05 10:00:00','2026-09-05 10:00:00','fixture',0,10);
+            INSERT INTO dot_applications(id,encounter_id,spell_name,target_name,landed_at,expires_at,damage_per_tick,total_ticks,source_file,source_offset,status) VALUES
+            (1,1,'Dawncall','Target','2026-09-05 10:00:00','2026-09-05 10:00:36',125,6,'fixture',1,'slain'),
+            (2,1,'Dawncall','Target','2026-09-05 10:00:00','2026-09-05 10:00:36',125,6,'fixture',2,'active'),
+            (3,1,'Dawncall','Target','2026-09-05 10:00:00','2026-09-05 10:00:36',125,6,'fixture',10,'active'),
+            (4,1,'Dawncall','Other','2026-09-05 10:00:00','2026-09-05 10:00:36',125,6,'fixture',3,'active');").unwrap();
+        const UPDATE: &str = "UPDATE dot_applications SET status=?,ended_at=? WHERE source_file=? AND target_name=? COLLATE NOCASE AND status='active' AND source_offset<=?";
+        let plan = |connection: &Connection| {
+            let mut statement = connection
+                .prepare(&format!("EXPLAIN QUERY PLAN {UPDATE}"))
+                .unwrap();
+            let rows = statement
+                .query_map(
+                    rusqlite::params!["slain", "2026-09-05 10:00:05", "fixture", "target", 5],
+                    |row| row.get::<_, String>(3),
+                )
+                .unwrap();
+            rows.collect::<Result<Vec<_>, _>>().unwrap().join(" ")
+        };
+        assert!(plan(&connection).contains("sqlite_autoindex_dot_applications_1"));
+        drop(connection);
+        assert_eq!(database.migrate().unwrap(), 60);
+        assert_eq!(database.migrate().unwrap(), 60);
+        let connection = database.connect().unwrap();
+        assert!(plan(&connection).contains("idx_dot_applications_live_target"));
+        assert_eq!(
+            connection
+                .execute(
+                    UPDATE,
+                    rusqlite::params!["slain", "2026-09-05 10:00:05", "fixture", "target", 5]
+                )
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            connection
+                .query_row(
+                    "SELECT COUNT(*) FROM dot_applications WHERE status='active' AND id IN (3,4)",
+                    [],
+                    |row| row.get::<_, i64>(0)
+                )
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            connection
+                .query_row("SELECT COUNT(*) FROM dot_applications", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            4
+        );
+    }
+
+    #[test]
     fn migration_is_additive_and_repeatable() {
         let directory = tempfile::tempdir().unwrap();
         let database = Database::open(directory.path().join("loot-tracker.db")).unwrap();
-        assert_eq!(database.migrate().unwrap(), 59);
-        assert_eq!(database.migrate().unwrap(), 59);
+        assert_eq!(database.migrate().unwrap(), 60);
+        assert_eq!(database.migrate().unwrap(), 60);
         let connection = database.connect().unwrap();
         for table in [
             "proc_occurrences",
@@ -616,7 +681,7 @@ mod tests {
     fn migrates_an_existing_schema_28_database_to_proc_metrics() {
         let directory = tempfile::tempdir().unwrap();
         let database = Database::open(directory.path().join("loot-tracker.db")).unwrap();
-        assert_eq!(database.migrate().unwrap(), 59);
+        assert_eq!(database.migrate().unwrap(), 60);
         {
             let connection = database.connect().unwrap();
             connection.execute(
@@ -648,7 +713,7 @@ mod tests {
                 .unwrap();
             assert_eq!(previous, 28);
         }
-        assert_eq!(database.migrate().unwrap(), 59);
+        assert_eq!(database.migrate().unwrap(), 60);
         let connection = database.connect().unwrap();
         let tables: i64 = connection
             .query_row(
@@ -678,7 +743,7 @@ mod tests {
     fn repairs_misordered_inferred_dot_event_timestamps() {
         let directory = tempfile::tempdir().unwrap();
         let database = Database::open(directory.path().join("loot-tracker.db")).unwrap();
-        assert_eq!(database.migrate().unwrap(), 59);
+        assert_eq!(database.migrate().unwrap(), 60);
         {
             let connection = database.connect().unwrap();
             connection.execute(
@@ -699,7 +764,7 @@ mod tests {
                 .execute("DELETE FROM schema_migrations WHERE version>=28", [])
                 .unwrap();
         }
-        assert_eq!(database.migrate().unwrap(), 59);
+        assert_eq!(database.migrate().unwrap(), 60);
         let connection = database.connect().unwrap();
         let repaired: (String, String) = connection.query_row(
             "SELECT happened_at,damage_type FROM damage_events WHERE source_file LIKE 'dot://%'",
@@ -717,7 +782,7 @@ mod tests {
     fn guild_only_cleric_calls_migration_removes_non_guild_rows() {
         let directory = tempfile::tempdir().unwrap();
         let database = Database::open(directory.path().join("loot-tracker.db")).unwrap();
-        assert_eq!(database.migrate().unwrap(), 59);
+        assert_eq!(database.migrate().unwrap(), 60);
         {
             let connection = database.connect().unwrap();
             connection
@@ -735,7 +800,7 @@ mod tests {
                 .unwrap();
         }
 
-        assert_eq!(database.migrate().unwrap(), 59);
+        assert_eq!(database.migrate().unwrap(), 60);
         let connection = database.connect().unwrap();
         let channels: Vec<String> = connection
             .prepare("SELECT channel FROM cleric_heal_calls ORDER BY id")
@@ -766,7 +831,7 @@ mod tests {
             connection.execute("INSERT INTO completed_split_items(item_name,value_pp,disposition) VALUES('Legacy sale',100,'sold')", []).unwrap();
             connection.execute("INSERT INTO completed_split_items(item_name,value_pp,disposition) VALUES('Legacy consumed',50,'consumed')", []).unwrap();
         }
-        assert_eq!(database.migrate().unwrap(), 59);
+        assert_eq!(database.migrate().unwrap(), 60);
         let connection = database.connect().unwrap();
         let sold: (String, Option<String>) = connection.query_row("SELECT payout_status,paid_at FROM completed_split_items WHERE item_name='Legacy sale'", [], |row| Ok((row.get(0)?,row.get(1)?))).unwrap();
         let consumed: (String, Option<String>) = connection.query_row("SELECT payout_status,paid_at FROM completed_split_items WHERE item_name='Legacy consumed'", [], |row| Ok((row.get(0)?,row.get(1)?))).unwrap();
@@ -798,7 +863,7 @@ mod tests {
             let item_id = connection.last_insert_rowid();
             connection.execute("INSERT INTO completed_split_members(completed_split_item_id,member_name) VALUES(?,'One'),(?,'Two')", [item_id,item_id]).unwrap();
         }
-        assert_eq!(database.migrate().unwrap(), 59);
+        assert_eq!(database.migrate().unwrap(), 60);
         let connection = database.connect().unwrap();
         let seeded: i64 = connection
             .query_row("SELECT COUNT(*) FROM completed_split_payouts", [], |row| {
