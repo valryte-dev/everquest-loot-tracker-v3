@@ -3738,12 +3738,12 @@ fn initial_live_offset(database: &Database, path: &Path, size: u64) -> Result<u6
 fn resolve_loot_mob(
     connection: &rusqlite::Connection,
     path: &Path,
+    source: &str,
     source_offset: i64,
     happened_at: NaiveDateTime,
     character: &str,
     last_mob: &mut HashMap<PathBuf, String>,
 ) -> Result<Option<String>, String> {
-    let source = path.display().to_string();
     let same_file = connection
         .query_row(
             "SELECT mob_name FROM activity_mob_history
@@ -3882,6 +3882,7 @@ fn apply_event(
             let mob_name = resolve_loot_mob(
                 c,
                 path,
+                source_file,
                 source_offset,
                 *happened_at,
                 active_character,

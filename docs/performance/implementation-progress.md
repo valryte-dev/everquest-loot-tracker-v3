@@ -169,3 +169,23 @@ Both runs matched the persisted oracle and drained all bytes. Enabled mode had t
 ### Verified source evidence
 
 Proc-evidence and replay capture now resolve the stored pathname with bounded registry alias metadata, validate the physical handle and its generation fingerprint, and verify the requested raw line or timestamp-and-target anchor at the original offset. Matching multiple generations, missing archives, or unverified source windows fall back to retained events. For unchanged legacy sources without registry entries, evidence anchors are verified at the original path. Capture reads complete records using the shared bounded record reader. This on-demand path does not participate in live ingestion, alter event keys, or change the existing saved replay format. Tests cover correct source capture through observed rename and original-path reuse, refusal of a missing archive's unrelated replacement, and identical anchors across two generations. Full validation passed: 291 Rust tests, 228 frontend tests, formatting, strict Clippy, production TypeScript and standalone Windows build at 15:24:59 Mountain time.
+
+### Schema-63 proposed event keys and cutover gate
+
+The additive immutable key registry distinguishes same-generation rename from a genuinely different generation reusing a pathname. Legacy-offset agreement alone no longer advances the shadow; the proposed key must also match what the legacy writer uses. Mismatches are counted without mutating existing event rows. The evidence reader recognizes the proposed opaque namespace without opening it as a physical path. A prospective disposable test applied the existing production event writers under a distinct proposed key after an old generation at the same path: 750 damage, 12 outgoing events, two encounters/procs/DoTs/loot/XP/CH records, one protected old encounter, no old purge/protection range applied to the new generation, and verified proc evidence for the new key. The test does not switch the production watcher. Loot's persisted-mob lookup now uses the storage source passed to the event writer (the legacy physical path today), preserving physical path separately for transient context.
+
+SQLite online backup verification created a copy of a populated schema-62 fixture, migrated only the copy twice, allocated separate opaque proposals for ambiguous aliases and retained a unique existing path proposal, and validated original and copy with `integrity_check` and `foreign_key_check`. The original schema, combat record and cursor are unchanged. This is a copied-fixture migration/rollback-storage test, not a full old/new executable test on the user's database. Final validation: 293 Rust (five opt-in ignored), 228 frontend, strict Clippy, formatting, production TypeScript; standalone production build passed at 15:32:50 Mountain time (the extra copied-fixture test was added afterward; it does not affect application code).
+
+Final same-binary pair (210,000 live lines at 5,000/sec plus 100,000 history records):
+
+| Metric | Shadow off | All shadows on |
+|---|---:|---:|
+| Wall throughput (lines/sec) | 5,001.78 | 5,001.62 |
+| Service throughput (lines/sec) | 7,720.8 | 7,608.0 |
+| Append p95 | 40.0 ms | 44.7 ms |
+| Append p99 | 66.7 ms | 77.9 ms |
+| Max writer hold | 49.3 ms | 52.6 ms |
+
+Both matched every event oracle. The two generation records, one scanner cursor and exact live offset reconciled with zero key, cursor or duplicate-damage disagreements. The 600,012-line extreme burst offered at 20,000/sec with all shadows enabled drained in approximately 58.3 seconds wall time, 10,289 lines/sec over ingest plus drain, with 65.5 ms maximum writer hold, 19.36 MB peak sampled backlog, zero final backlog, zero duplicates and all exact oracles. This is comparable to the previous schema-60 burst (10,280 lines/sec and 62.6 ms maximum hold) and shows no meaningful sustained throughput regression, not mathematically zero cost or sustained 20,000/sec. [Raw measurements](event-key-shadow-benchmark-2026-12-20.json).
+
+The next gate is the explicit compatibility/rollback policy in [source identity design](source-identity-design.md#cutover-and-rollback-decision-required). The schema and path resolver are additive, but pre-compatibility executables do not understand future opaque event keys or generation cursors. Do not activate the production writer until a compatible rollback build, live/historical generation-reader parity and copied-database activation/recovery are verified. The 5,000/sec ten-minute test, 24-hour endurance, cross-platform CI and real desktop UI responsiveness remain open. No production database mutation, new-key ingestion, remote push or public release was performed.

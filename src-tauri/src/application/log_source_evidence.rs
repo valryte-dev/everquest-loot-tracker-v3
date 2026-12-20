@@ -109,13 +109,25 @@ impl<'a> Resolver<'a> {
             return Ok(None);
         }
         if !self.paths.contains_key(source) {
-            let mut statement=self.connection.prepare("SELECT g.id,a.path,g.physical_key,
+            let logical_key = source.starts_with(log_source_identity::EVENT_KEY_PREFIX);
+            let sql = if logical_key {
+                "SELECT g.id,a.path,g.physical_key,
+                       MAX(g.live_offset,COALESCE(s.verified_offset,0)),
+                       CASE WHEN g.live_offset>=COALESCE(s.verified_offset,0) THEN g.checkpoint ELSE s.checkpoint END
+                FROM log_source_event_keys proposed JOIN log_sources g ON g.id=proposed.source_id
+                JOIN log_source_aliases a ON a.source_id=g.id
+                LEFT JOIN log_source_scan_state s ON s.source_id=g.id
+                WHERE proposed.event_key=? LIMIT ?"
+            } else {
+                "SELECT g.id,a.path,g.physical_key,
                        MAX(g.live_offset,COALESCE(s.verified_offset,0)),
                        CASE WHEN g.live_offset>=COALESCE(s.verified_offset,0) THEN g.checkpoint ELSE s.checkpoint END
                 FROM log_source_aliases original JOIN log_sources g ON g.id=original.source_id
                 JOIN log_source_aliases a ON a.source_id=g.id
                 LEFT JOIN log_source_scan_state s ON s.source_id=g.id
-                WHERE original.path=? LIMIT ?").map_err(|e|e.to_string())?;
+                WHERE original.path=? LIMIT ?"
+            };
+            let mut statement = self.connection.prepare(sql).map_err(|e| e.to_string())?;
             let rows = statement
                 .query_map(rusqlite::params![source, MAX_CANDIDATES + 1], |row| {
                     Ok(Candidate {
@@ -129,7 +141,7 @@ impl<'a> Resolver<'a> {
                 .map_err(|e| e.to_string())?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| e.to_string())?;
-            let value = if rows.is_empty() {
+            let value = if rows.is_empty() && !logical_key {
                 Candidates::Legacy
             } else if rows.len() > MAX_CANDIDATES {
                 Candidates::TooMany

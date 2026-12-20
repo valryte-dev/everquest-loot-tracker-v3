@@ -102,11 +102,12 @@ pub(super) struct Observation {
     pub boundary_state: Option<String>,
     pub last_mob: Option<String>,
     prefix: Vec<u8>,
+    key_agrees: bool,
 }
 
 impl Observation {
     pub fn agrees(&self, legacy_offset: u64) -> bool {
-        self.offset == legacy_offset
+        self.offset == legacy_offset && self.key_agrees
     }
 }
 
@@ -120,6 +121,32 @@ struct Generation {
     bootstrap_allowed: bool,
     live_initialized: bool,
     scan_state_present: bool,
+    event_key: Option<String>,
+}
+
+pub(super) const EVENT_KEY_PREFIX: &str = "log-source://";
+
+fn allocate_event_key(
+    connection: &Connection,
+    id: i64,
+    path: Option<&str>,
+) -> Result<String, String> {
+    let key = path
+        .filter(|path| !path.starts_with(EVENT_KEY_PREFIX))
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("{EVENT_KEY_PREFIX}{id}"));
+    connection
+        .execute(
+            "INSERT INTO log_source_event_keys(source_id,event_key) VALUES(?,?)",
+            params![id, key],
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(key)
+}
+
+fn record_key_mismatch(connection: &Connection, id: i64) -> Result<(), String> {
+    connection.execute("UPDATE log_source_event_keys SET key_mismatch_count=key_mismatch_count+1 WHERE source_id=?",[id]).map_err(|e|e.to_string())?;
+    Ok(())
 }
 
 /// Validate the most advanced fingerprint from either the live consumer or
@@ -138,8 +165,9 @@ fn resolve_generation(
             "SELECT g.id,g.live_offset,g.boundary_state,g.last_mob,
                 MAX(g.live_offset,COALESCE(s.verified_offset,0)),
                 CASE WHEN g.live_offset>=COALESCE(s.verified_offset,0) THEN g.checkpoint ELSE s.checkpoint END,
-                COALESCE(s.bootstrap_allowed,0),COALESCE(s.live_initialized,1),s.source_id IS NOT NULL
+                COALESCE(s.bootstrap_allowed,0),COALESCE(s.live_initialized,1),s.source_id IS NOT NULL,k.event_key
              FROM log_sources g LEFT JOIN log_source_scan_state s ON s.source_id=g.id
+             LEFT JOIN log_source_event_keys k ON k.source_id=g.id
              WHERE g.physical_key=? ORDER BY g.id DESC LIMIT 1",
             [&key],
             |row| {
@@ -153,6 +181,7 @@ fn resolve_generation(
                         bootstrap_allowed: row.get(6)?,
                         live_initialized: row.get(7)?,
                         scan_state_present: row.get(8)?,
+                        event_key:row.get(9)?,
                         prefix: Vec::new(),
                     },
                     row.get::<_, Vec<u8>>(5)?,
@@ -182,6 +211,11 @@ fn resolve_generation(
                 )
                 .map_err(|e| e.to_string())?;
         }
+        if observation.event_key.is_none() {
+            // A rollback build may create a new generation without a key.
+            // Its original path ownership is not proven, so do not claim it.
+            observation.event_key = Some(allocate_event_key(connection, observation.id, None)?);
+        }
         observation
     } else {
         let known_path = connection
@@ -206,6 +240,11 @@ fn resolve_generation(
             bootstrap_allowed,
             live_initialized: false,
             scan_state_present: true,
+            event_key: Some(allocate_event_key(
+                connection,
+                id,
+                bootstrap_allowed.then_some(path),
+            )?),
         }
     };
     connection
@@ -224,7 +263,10 @@ fn bootstrap_offset(
     legacy_offset: u64,
     size: u64,
 ) -> Result<u64, String> {
-    if !generation.bootstrap_allowed || legacy_offset > size {
+    if !generation.bootstrap_allowed
+        || legacy_offset > size
+        || generation.event_key.as_deref() != Some(path)
+    {
         return Ok(0);
     }
     let reused = connection
@@ -275,7 +317,11 @@ pub(super) fn observe(
         boundary_state: generation.boundary_state,
         last_mob: generation.last_mob,
         prefix,
+        key_agrees: generation.event_key.as_deref() == Some(path),
     };
+    if !observation.key_agrees {
+        record_key_mismatch(connection, observation.id)?;
+    }
     if !observation.agrees(legacy_offset) {
         // Record disagreement without attempting to advance the new offset
         // using data written under the old source identity.
@@ -316,11 +362,12 @@ pub(super) struct ScanObservation {
     tail: VecDeque<u8>,
     sampled: u64,
     sampleable: bool,
+    key_agrees: bool,
 }
 
 impl ScanObservation {
     pub fn agrees(&self, legacy_offset: u64) -> bool {
-        self.offset == legacy_offset
+        self.offset == legacy_offset && self.key_agrees
     }
 
     /// Keep only the prefix and final 256 bytes from complete records already
@@ -396,7 +443,11 @@ fn observe_scanner_cursor(
         }
         start
     };
-    if offset != legacy_offset {
+    let key_agrees = generation.event_key.as_deref() == Some(path);
+    if !key_agrees {
+        record_key_mismatch(connection, generation.id)?;
+    }
+    if offset != legacy_offset || !key_agrees {
         connection.execute("UPDATE log_source_scanner_cursors SET mismatch_count=mismatch_count+1 WHERE source_id=? AND scanner=?",params![generation.id,scanner.key()]).map_err(|e|e.to_string())?;
     }
     let mut prefix = if offset <= generation.verified_offset {
@@ -413,6 +464,7 @@ fn observe_scanner_cursor(
         tail: VecDeque::with_capacity(CHECKPOINT_BYTES),
         sampled: 0,
         sampleable: true,
+        key_agrees,
     })
 }
 

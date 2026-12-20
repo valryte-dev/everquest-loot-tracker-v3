@@ -625,6 +625,134 @@ fn scanner_cursor_and_fingerprint_rollback_with_legacy_transaction() {
 }
 
 #[test]
+fn proposed_generation_key_separates_reused_offsets_and_preserved_ranges() {
+    use crate::application::log_source_identity as identity;
+    let dir = tempfile::tempdir().unwrap();
+    let database = Database::open(dir.path().join("loot.db")).unwrap();
+    database.migrate().unwrap();
+    let log = dir.path().join("eqlog_Tester_P1999Green.txt");
+    let mut first = fixture(0, 1, true);
+    first.push_str("extra trailing old log line\n");
+    fs::write(&log, first.as_bytes()).unwrap();
+    let mut tracker = fixture_tracker(dir.path());
+    let mut offsets = HashMap::from([(log.clone(), 0)]);
+    let mut mobs = HashMap::new();
+    while offsets[&log] < first.len() as u64 {
+        let before = offsets[&log];
+        super::process_log_internal_mode(
+            &database,
+            &log,
+            &mut offsets,
+            &mut mobs,
+            Some(&mut tracker),
+            true,
+        )
+        .unwrap();
+        assert!(offsets[&log] > before);
+    }
+    let source = log.display().to_string();
+    let mut db = database.connect().unwrap();
+    assert_eq!(scalar(&db, "SELECT SUM(damage) FROM damage_events"), 375);
+    db.execute("UPDATE damage_encounters SET is_protected=1", [])
+        .unwrap();
+    db.execute("INSERT INTO purged_damage_encounter_ranges(source_file,first_source_offset,last_source_offset,character_name,mob_name,started_at) VALUES(?,0,?,'Tester','a frost giant','2026-09-05 10:00:00')",rusqlite::params![source,first.len()]).unwrap();
+    let second = fixture(1, 1, true);
+    assert!(second.len() < first.len());
+    fs::write(&log, second.as_bytes()).unwrap();
+    let mut file = fs::File::open(&log).unwrap();
+    let tx = db.transaction().unwrap();
+    let generation =
+        identity::observe(&tx, &mut file, &source, "Tester", second.len() as u64, 0).unwrap();
+    assert_eq!(generation.offset, 0);
+    assert!(!generation.agrees(0)); // offset alone is not parity
+    let proposed: String = tx
+        .query_row(
+            "SELECT event_key FROM log_source_event_keys WHERE source_id=?",
+            [generation.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(proposed.starts_with(identity::EVENT_KEY_PREFIX));
+    assert_eq!(
+        scalar(
+            &tx,
+            "SELECT SUM(key_mismatch_count) FROM log_source_event_keys"
+        ),
+        1
+    );
+    assert!(!super::load_suppressed_combat_ranges(&tx, &source, 0)
+        .unwrap()
+        .is_empty());
+    assert!(super::load_suppressed_combat_ranges(&tx, &proposed, 0)
+        .unwrap()
+        .is_empty());
+    // Prospective namespace parity only: exercise the ordinary production
+    // event writer under the immutable proposed key in the disposable fixture.
+    // The actual watcher does not select this key yet.
+    let mut tracker = DotTracker::new(SpellCatalog::open(dir.path().join("spells.db")).unwrap());
+    let mut mobs = HashMap::new();
+    let mut offset = 0i64;
+    for raw in second.split_inclusive('\n') {
+        let line = raw.trim_end_matches(['\r', '\n']);
+        let envelope = parse_envelope(line);
+        let event = envelope.and_then(|(at, body)| super::parse_event_body(at, body, "Tester"));
+        if let Some(event) = event.as_ref() {
+            super::apply_event(
+                &tx, &log, &proposed, "Tester", offset, line, event, None, &mut mobs,
+            )
+            .unwrap();
+        }
+        if let Some(envelope) = envelope {
+            tracker
+                .process_envelope(&tx, &proposed, offset, envelope, "Tester", event.as_ref())
+                .unwrap();
+        }
+        offset += raw.len() as i64;
+    }
+    identity::commit_boundary(
+        &tx,
+        &generation,
+        &mut file,
+        offset as u64,
+        second.as_bytes(),
+        None,
+        None,
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    assert_eq!(scalar(&db, "SELECT COUNT(*) FROM damage_encounters"), 2);
+    assert_eq!(scalar(&db, "SELECT SUM(damage) FROM damage_events"), 750);
+    assert_eq!(scalar(&db, "SELECT COUNT(*) FROM damage_events"), 12);
+    assert_eq!(scalar(&db, "SELECT COUNT(*) FROM proc_occurrences"), 2);
+    assert_eq!(scalar(&db, "SELECT COUNT(*) FROM dot_applications"), 2);
+    assert_eq!(scalar(&db, "SELECT COUNT(*) FROM loot_drops"), 2);
+    assert_eq!(
+        scalar(&db, "SELECT COUNT(*) FROM experience_gain_events"),
+        2
+    );
+    assert_eq!(scalar(&db, "SELECT COUNT(*) FROM cleric_heal_calls"), 2);
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT COUNT(*) FROM damage_encounters WHERE is_protected=1"
+        ),
+        1
+    );
+    let second_id: i64 = db
+        .query_row(
+            "SELECT id FROM damage_encounters WHERE source_file=?",
+            [&proposed],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let evidence = serde_json::to_value(
+        crate::application::proc_evidence::load(&database, second_id, "Tester").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(evidence["occurrences"][0]["evidenceSource"], "source-log");
+}
+
+#[test]
 #[ignore = "opt-in performance benchmark; disposable database"]
 fn mixed_live_ingestion_baseline() {
     let rounds = setting("ELT_BENCH_ROUNDS", 300, 1, 100_000);
@@ -943,6 +1071,10 @@ fn mixed_live_ingestion_baseline() {
         &db,
         "SELECT COALESCE(SUM(mismatch_count),0) FROM log_sources",
     );
+    let key_mismatches = scalar(
+        &db,
+        "SELECT COALESCE(SUM(key_mismatch_count),0) FROM log_source_event_keys",
+    );
     let shadow_offset = scalar(&db, "SELECT COALESCE(MAX(live_offset),0) FROM log_sources");
     let shadow_scanners = scalar(&db, "SELECT COUNT(*) FROM log_source_scanner_cursors");
     let scanner_mismatches = scalar(
@@ -960,6 +1092,7 @@ fn mixed_live_ingestion_baseline() {
     assert_eq!(shadow_mismatches, 0);
     assert_eq!(shadow_scanners, i64::from(source_shadow && contention));
     assert_eq!(scanner_mismatches, 0);
+    assert_eq!(key_mismatches, 0);
     if source_shadow {
         assert_eq!(shadow_offset, persisted_offset);
         if contention {
@@ -986,7 +1119,7 @@ fn mixed_live_ingestion_baseline() {
         let rows=statement.query_map([],|row|row.get::<_,String>(3)).unwrap().collect::<Result<Vec<_>,_>>().unwrap();
         (name,rows)
     }).collect::<std::collections::BTreeMap<_,_>>();
-    let shadow_result = json!({"enabled":source_shadow,"generations":shadow_generations,"mismatches":shadow_mismatches,"offset":shadow_offset,"scannerCursors":shadow_scanners,"scannerMismatches":scanner_mismatches,"scannerOffset":scanner_offset});
+    let shadow_result = json!({"enabled":source_shadow,"generations":shadow_generations,"mismatches":shadow_mismatches,"keyMismatches":key_mismatches,"offset":shadow_offset,"scannerCursors":shadow_scanners,"scannerMismatches":scanner_mismatches,"scannerOffset":scanner_offset});
     println!(
         "INGESTION_BENCHMARK_JSON {}",
         json!({

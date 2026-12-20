@@ -51,6 +51,8 @@ Schema 61 adds only `log_sources` and `log_source_aliases` for opt-in live gener
 
 Schema 62 adds `log_source_scan_state` and `log_source_scanner_cursors`; it seeds the first only from previously observed shadow generations. All four existing historical cursors and their event tables are unchanged. Historical and live fingerprints share the physical generation, but only the historical high water is stored in the new state table so live commits retain one shadow row update. Older code ignores the new tables; a later upgrade can conservatively adopt a generation created by schema-61 code during rollback. The explicit XP and damage rebuild operations rewind their derived shadow cursors with the corresponding legacy cursor reset. Leave both new tables in place for code rollback. The opt-in flag is unchanged.
 
+Schema 63 adds only `log_source_event_keys`, an immutable proposed namespace per generation. Existing single, unambiguous aliases can retain their pathname as the proposed key; ambiguous or reused paths obtain a `log-source://<id>` proposal. This table changes neither the existing event rows nor their unique indexes. The watcher and historical scanners still write the legacy pathname, and observation records disagreement if either the proposed key or the offset differs. Older builds ignore the new table. No user database cutover or rollback compatibility exception has been implemented.
+
 ## Combat schema compatibility
 
 Schema 31 adds the derived `combat_pet_evidence` table used to classify multi-word and otherwise-unowned pets as separate outgoing fighters. It contains no user-authored data and is rebuilt by a Damage Tracker rescan. Builds before schema 31 ignore this additive table.
