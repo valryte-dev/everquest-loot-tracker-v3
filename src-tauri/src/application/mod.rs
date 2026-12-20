@@ -116,12 +116,12 @@ impl AppState {
             self.spell_catalog.clone(),
         );
         services::start_update_check(
-            self.database_path.clone(),
+            self.database.clone(),
             app_handle.clone(),
             self.revision.clone(),
         );
         services::start_market_refresh(
-            self.database_path.clone(),
+            self.database.clone(),
             app_handle.clone(),
             self.revision.clone(),
         );
@@ -131,7 +131,7 @@ impl AppState {
             self.revision.clone(),
         );
         timer_sync::start(self.database.clone());
-        services::start_web(self.database_path.clone());
+        services::start_web(self.database.clone());
     }
 }
 
@@ -598,6 +598,16 @@ pub async fn damage_meter_snapshot(
         .map_err(|error| error.to_string())?
 }
 #[tauri::command]
+pub async fn damage_momentum_snapshot(
+    state: tauri::State<'_, AppState>,
+    id: i64,
+) -> Result<Vec<damage_meter::MeterDamageBucket>, String> {
+    let database = state.database.clone();
+    tauri::async_runtime::spawn_blocking(move || damage_meter::load_momentum(&database, id))
+        .await
+        .map_err(|error| error.to_string())?
+}
+#[tauri::command]
 pub async fn damage_proc_evidence(
     state: tauri::State<'_, AppState>,
     encounter_id: i64,
@@ -751,8 +761,18 @@ pub async fn mutate_app(
     request: MutationRequest,
 ) -> Result<Value, String> {
     let result = match request.action.as_str() {
-        "update.check" => services::check_for_update(&state.database),
-        "market.refresh" => services::refresh_market(&state.database),
+        "update.check" => {
+            let database = state.database.clone();
+            tauri::async_runtime::spawn_blocking(move || services::check_for_update(&database))
+                .await
+                .map_err(|error| error.to_string())?
+        }
+        "market.refresh" => {
+            let database = state.database.clone();
+            tauri::async_runtime::spawn_blocking(move || services::refresh_market(&database))
+                .await
+                .map_err(|error| error.to_string())?
+        }
         "modelPack.download" => {
             let database = state.database.clone();
             let tasks = state.tasks.clone();

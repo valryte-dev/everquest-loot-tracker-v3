@@ -68,6 +68,7 @@ describe("live DPS analytics",()=>{
   };
   expect(damageEncounterSnapshotChanged([base],[base])).toBe(false);
   expect(damageEncounterSnapshotChanged([base],[{...base,totalDamage:150,hitCount:3,lastDamageAt:"2026-09-16 15:00:06"}])).toBe(true);
+  expect(damageEncounterSnapshotChanged([base],[{...base,procCount:1}])).toBe(true);
   expect(damageEncounterSnapshotChanged([], [base])).toBe(true);
   expect(mergeLiveDamageEncounters([{...base,isProtected:true}],[{...base,totalDamage:150}])).toEqual([{...base,totalDamage:150,isProtected:true}]);
   expect(mergeRecentRows([{id:1,value:"old"},{id:2,value:"keep"}],[{id:1,value:"new"},{id:3,value:"latest"}])).toEqual([{id:1,value:"new"},{id:3,value:"latest"},{id:2,value:"keep"}]);

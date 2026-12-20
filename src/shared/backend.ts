@@ -1,6 +1,6 @@
 import type { ExperienceCapturePreview, ExperienceGaugeRegion, ExperienceHistoryRebuildResult, ExperienceReading, ExperienceTrackingSnapshot, FriendsEditResult, FriendsSyncResult, FriendsSyncSnapshot } from "./contracts";
 import type { TimerSyncStatus } from "./contracts";
-import type { DamageMeterSnapshot } from "./contracts";
+import type { DamageMeterSnapshot, MeterDamageBucket } from "./contracts";
 import { invoke } from "@tauri-apps/api/core";
 import type { ActivityHistorySnapshot, AppSnapshot, BootstrapStatus, DamageEncounterDetail, DatabaseCleanupPreview, DatabaseStats, DeathReportDetail, DiagnosticsReport, GlobalStatusSnapshot, SpellCatalogStatus, SpellInfo, DotTrainingReport, ChTrainingReport, ReplayFile, ReplayFileEntry, ClericHealReplayCall, ClericHealReplayFile, ClericHealReplayEntry, ProcCoachStatus, ProcCoachReview, ProcCoachSavedReview, FightPurgePreview, ProtectedFight, ProcEvidenceReport, ModelPackStatus, WardrobeCatalogItem, WardrobeSetItem, WardrobeSetSummary, SpawnKillScanOptions, SpawnKillScanResult, SpawnTimerCatalogImportResult, SpawnTimerLookupResult, SpawnTimerOverride, SpawnTimerSnapshot, MapSnapshot, PortraitProviderStatus, PortraitProject, PortraitGenerateRequest, PortraitGenerateResult, PortraitRefineResult } from "./contracts";
 
@@ -70,6 +70,7 @@ export const getDeathReportDetails=(id:number)=>desktop()?invoke<DeathReportDeta
 export const getDamageEncounterDetails=(id:number)=>desktop()?invoke<DamageEncounterDetail>("damage_encounter_details",{id}):Promise.reject(new Error("Damage encounters are available in the desktop app."));
 export const getDamageEncounterTelemetry=(id:number)=>desktop()?invoke<DamageEncounterDetail["events"]>("damage_encounter_telemetry",{id}):Promise.resolve([]);
 export const getDamageMeterSnapshot=(id:number,names:string[])=>desktop()?invoke<DamageMeterSnapshot>("damage_meter_snapshot",{id,names}):Promise.resolve({timeline:[],directSpells:[]});
+export const getDamageMomentumSnapshot=(id:number)=>desktop()?invoke<MeterDamageBucket[]>("damage_momentum_snapshot",{id}):Promise.resolve([]);
 export const getDamageProcEvidence=(encounterId:number,playerName:string)=>desktop()?invoke<ProcEvidenceReport>("damage_proc_evidence",{encounterId,playerName}):Promise.reject(new Error("Proc evidence is available in the desktop app."));
 export const mutate=async(action:string,payload:Record<string,unknown>={})=>desktop()?invoke<unknown>("mutate_app",{request:{action,payload}}):null;
 export const getSpellInfo=(spellName:string)=>desktop()?invoke<SpellInfo>("spell_info",{spellName}):Promise.reject(new Error("Spell information is available in the desktop app."));

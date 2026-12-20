@@ -75,7 +75,9 @@ pub(super) struct Totals {
     dot_us: u64,
     writer_wait_us: u64,
     writer_hold_us: u64,
+    max_writer_hold_us: u64,
     transaction_us: u64,
+    max_transaction_us: u64,
     commit_us: u64,
     last_file_size: u64,
     last_committed_offset: u64,
@@ -172,6 +174,8 @@ impl Drop for Batch {
         total.writer_wait_us += micros(self.writer_wait);
         total.writer_hold_us += micros(self.writer_hold);
         total.transaction_us += micros(self.transaction);
+        total.max_writer_hold_us = total.max_writer_hold_us.max(micros(self.writer_hold));
+        total.max_transaction_us = total.max_transaction_us.max(micros(self.transaction));
         total.commit_us += micros(self.commit);
         if let Some(offset) = self.committed_offset {
             total.committed_batches += 1;

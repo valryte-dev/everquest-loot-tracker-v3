@@ -2,7 +2,7 @@ use super::combat_metrics::{
     insert_or_get_damage_encounter, record_inferred_dot_tick, record_inferred_proc_damage,
 };
 use crate::{
-    domain::log_events::{parse_envelope, LogEvent},
+    domain::log_events::LogEvent,
     infrastructure::{
         proc_catalog,
         spell_catalog::{CombatSpellProfile, SpellCatalog},
@@ -132,6 +132,7 @@ impl DotTracker {
         }
     }
 
+    #[cfg(test)]
     pub fn process_line(
         &mut self,
         connection: &rusqlite::Connection,
@@ -141,9 +142,28 @@ impl DotTracker {
         character: &str,
         event: Option<&LogEvent>,
     ) -> Result<usize, String> {
-        let Some((happened_at, body)) = parse_envelope(raw) else {
+        let Some(envelope) = crate::domain::log_events::parse_envelope(raw) else {
             return Ok(0);
         };
+        self.process_envelope(
+            connection,
+            source,
+            source_offset,
+            envelope,
+            character,
+            event,
+        )
+    }
+
+    pub(super) fn process_envelope(
+        &mut self,
+        connection: &rusqlite::Connection,
+        source: &str,
+        source_offset: i64,
+        (happened_at, body): (NaiveDateTime, &str),
+        character: &str,
+        event: Option<&LogEvent>,
+    ) -> Result<usize, String> {
         self.refresh_profiles();
         let preceding_non_melee = self.recent_non_melee.take();
         let mut changed = 0;

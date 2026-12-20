@@ -8,7 +8,9 @@ use crate::{
         quakes, services,
         system_tasks::TaskRegistry,
     },
-    domain::log_events::{parse_log_event, ChatChannel, GroupChangeKind, LogEvent},
+    domain::log_events::{
+        parse_envelope, parse_event_body, parse_log_event, ChatChannel, GroupChangeKind, LogEvent,
+    },
     domain::merchant::{parse_listing_items, CatalogItem},
     infrastructure::{database::Database, spell_catalog::SpellCatalog},
 };
@@ -120,7 +122,7 @@ pub fn start(
     let backlog_database = database.clone();
     let backlog_app_handle = app_handle.clone();
     let backlog_revision = revision.clone();
-    let upload_database_path = database.path().to_owned();
+    let upload_database = database.clone();
     let upload_app_handle = app_handle.clone();
     let upload_revision = revision.clone();
     let upload_tasks = tasks.clone();
@@ -161,7 +163,7 @@ pub fn start(
         .name("planner-upload-worker".into())
         .spawn(move || {
             planner_upload_worker(
-                upload_database_path,
+                upload_database,
                 upload_app_handle,
                 upload_revision,
                 upload_tasks,
@@ -301,19 +303,19 @@ fn damage_summary_backfill_worker(
     let _ = app_handle.emit("data-changed", "damage.summary");
 }
 fn planner_upload_worker(
-    database_path: PathBuf,
+    database: Database,
     app_handle: tauri::AppHandle,
     revision: Arc<AtomicU64>,
     tasks: TaskRegistry,
 ) {
-    let Ok(database) = Database::open(database_path) else {
-        return;
-    };
-    if let Ok(connection) = database.connect() {
-        let _ = connection.execute(
+    {
+        let _writer_guard = database.writer_guard();
+        if let Ok(connection) = database.connect() {
+            let _ = connection.execute(
             "UPDATE planner_upload_jobs SET status='pending', updated_at=CURRENT_TIMESTAMP WHERE status='running'",
             [],
         );
+        }
     }
     loop {
         let job = database.connect().ok().and_then(|connection| {
@@ -340,12 +342,15 @@ fn planner_upload_worker(
             thread::sleep(Duration::from_secs(2));
             continue;
         };
-        let claimed = database.connect().ok().and_then(|connection| {
+        let claimed = {
+            let _writer_guard = database.writer_guard();
+            database.connect().ok().and_then(|connection| {
             connection.execute(
                 "UPDATE planner_upload_jobs SET status='running',updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='pending'",
                 [id],
             ).ok()
-        }).unwrap_or(0) == 1;
+            }).unwrap_or(0) == 1
+        };
         if !claimed {
             continue;
         }
@@ -361,40 +366,44 @@ fn planner_upload_worker(
             &database,
             &json!({"files":[{"name":file_name,"text":text}]}),
         );
-        if let Ok(connection) = database.connect() {
-            match &result {
-                Ok(value) => {
-                    let url = value
-                        .get("url")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("");
-                    let _=connection.execute(
+        {
+            let _writer_guard = database.writer_guard();
+            if let Ok(connection) = database.connect() {
+                match &result {
+                    Ok(value) => {
+                        let url = value
+                            .get("url")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("");
+                        let _=connection.execute(
                         "UPDATE planner_upload_jobs
                          SET status='completed',payload_text='',attempts=attempts+1,last_error='',review_url=?,updated_at=CURRENT_TIMESTAMP
                          WHERE id=?",
                         params![url,id],
                     );
-                    let _=connection.execute(
+                        let _=connection.execute(
                         "DELETE FROM planner_upload_jobs WHERE status='completed' AND datetime(updated_at)<datetime('now','-30 days')",
                         [],
                     );
-                    log(&database,"info","planner","Uploaded export; the private review link is available on Import and System");
-                }
-                Err(error) => {
-                    let delay = (5_i64.saturating_mul(1_i64 << attempts.min(6) as u32)).min(300);
-                    let modifier = format!("+{delay} seconds");
-                    let _=connection.execute(
+                        log(&database,"info","planner","Uploaded export; the private review link is available on Import and System");
+                    }
+                    Err(error) => {
+                        let delay =
+                            (5_i64.saturating_mul(1_i64 << attempts.min(6) as u32)).min(300);
+                        let modifier = format!("+{delay} seconds");
+                        let _=connection.execute(
                         "UPDATE planner_upload_jobs
                          SET status='pending',attempts=attempts+1,last_error=?,next_attempt_at=datetime('now',?),updated_at=CURRENT_TIMESTAMP
                          WHERE id=?",
                         params![error,modifier,id],
                     );
-                    log(
-                        &database,
-                        "error",
-                        "planner",
-                        &format!("Inventory upload failed; retrying automatically: {error}"),
-                    );
+                        log(
+                            &database,
+                            "error",
+                            "planner",
+                            &format!("Inventory upload failed; retrying automatically: {error}"),
+                        );
+                    }
                 }
             }
         }
@@ -1881,7 +1890,8 @@ fn scan_damage_batch(
         }
         let text = String::from_utf8_lossy(&line_bytes);
         let line = text.trim_end_matches(['\r', '\n']);
-        let event = parse_log_event(line, &character);
+        let envelope = parse_envelope(line);
+        let event = envelope.and_then(|(at, body)| parse_event_body(at, body, &character));
         let suppressed = offset_in_ranges(&suppressed_ranges, line_offset as i64);
         if let Some(event) = event
             .clone()
@@ -2065,12 +2075,12 @@ fn scan_damage_batch(
             }
         }
         if !suppressed {
-            if let Some(tracker) = dot_tracker.as_deref_mut() {
-                inserted += tracker.process_line(
+            if let (Some(tracker), Some(envelope)) = (dot_tracker.as_deref_mut(), envelope) {
+                inserted += tracker.process_envelope(
                     &transaction,
                     &source,
                     line_offset as i64,
-                    line,
+                    envelope,
                     &character,
                     event.as_ref(),
                 )?;
@@ -2268,18 +2278,19 @@ fn record_observed_melee_event_impl(
     weapon_loadout_override: Option<Option<i64>>,
 ) -> Result<usize, String> {
     if check_duplicate {
-        let recorded: bool = connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM damage_events WHERE source_file=?1 AND source_offset=?2) OR EXISTS(SELECT 1 FROM damage_received_events WHERE source_file=?1 AND source_offset=?2)",
+        let recorded: bool = connection.prepare_cached("SELECT EXISTS(SELECT 1 FROM damage_events WHERE source_file=?1 AND source_offset=?2) OR EXISTS(SELECT 1 FROM damage_received_events WHERE source_file=?1 AND source_offset=?2)").map_err(|error|error.to_string())?.query_row(
             params![source,source_offset], |row| row.get(0),
         ).map_err(|error|error.to_string())?;
         if recorded {
             return Ok(0);
         }
     }
+    // Both possible destinations have already been checked above.
+    let check_duplicate = false;
     let happened_at_text = happened_at.to_string();
     let (target_is_known, subject_is_known, attacks_active_target, subject_is_active_mob) =
         connection
-            .query_row(
+            .prepare_cached(
                 "SELECT
                     EXISTS(SELECT 1 FROM known_members WHERE name=?1 COLLATE NOCASE)
                     OR EXISTS(SELECT 1 FROM combat_pet_evidence
@@ -2297,6 +2308,9 @@ fn record_observed_melee_event_impl(
                     EXISTS(SELECT 1 FROM damage_encounters
                         WHERE source_file=?3 AND character_name=?4 COLLATE NOCASE
                           AND mob_name=?2 COLLATE NOCASE AND outcome='active')",
+            )
+            .map_err(|error| error.to_string())?
+            .query_row(
                 params![
                     target_name,
                     subject_name,
@@ -2477,8 +2491,7 @@ fn record_incoming_damage_event_impl(
     const ENCOUNTER_GAP_SECONDS: i64 = 120;
     if check_duplicate {
         let already_recorded = connection
-            .query_row(
-                "SELECT 1 FROM damage_received_events WHERE source_file=? AND source_offset=? LIMIT 1",
+            .prepare_cached("SELECT 1 FROM damage_received_events WHERE source_file=? AND source_offset=? LIMIT 1").map_err(|error|error.to_string())?.query_row(
                 params![source, source_offset],
                 |_| Ok(()),
             )
@@ -2490,14 +2503,16 @@ fn record_incoming_damage_event_impl(
         }
     }
     let active = connection
-        .query_row(
+        .prepare_cached(
             "SELECT id,last_damage_at FROM damage_encounters
              WHERE source_file=? AND character_name=? COLLATE NOCASE
                AND mob_name=? COLLATE NOCASE AND outcome='active'
              ORDER BY last_source_offset DESC LIMIT 1",
-            params![source, character, attacker_name],
-            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
         )
+        .map_err(|error| error.to_string())?
+        .query_row(params![source, character, attacker_name], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })
         .optional()
         .map_err(|error| error.to_string())?;
     let mut encounter_id = active.as_ref().map(|value| value.0);
@@ -2528,33 +2543,35 @@ fn record_incoming_damage_event_impl(
         )?,
     };
     let created = connection
-        .execute(
+        .prepare_cached(
             "INSERT OR IGNORE INTO damage_received_events(
                 encounter_id,happened_at,attacker_name,target_name,attack_kind,damage,
                 raw_line,source_file,source_offset
              ) VALUES(?,?,?,?,?,?,?,?,?)",
-            params![
-                encounter_id,
-                happened_at.to_string(),
-                attacker_name,
-                target_name,
-                attack,
-                amount as i64,
-                raw,
-                source,
-                source_offset
-            ],
         )
+        .map_err(|error| error.to_string())?
+        .execute(params![
+            encounter_id,
+            happened_at.to_string(),
+            attacker_name,
+            target_name,
+            attack,
+            amount as i64,
+            raw,
+            source,
+            source_offset
+        ])
         .map_err(|error| error.to_string())?;
     if created > 0 {
         let happened_at_text = happened_at.to_string();
         connection
-            .execute(
+            .prepare_cached(
                 "UPDATE damage_encounters
                  SET last_damage_at=?,last_source_offset=MAX(last_source_offset,?)
                  WHERE id=?",
-                params![happened_at_text, source_offset, encounter_id],
             )
+            .map_err(|error| error.to_string())?
+            .execute(params![happened_at_text, source_offset, encounter_id])
             .map_err(|error| error.to_string())?;
     }
     Ok(created)
@@ -2647,11 +2664,11 @@ fn record_damage_event_impl(
     // eventual INSERT OR IGNORE is rejected.
     if check_duplicate {
         let already_recorded = connection
-            .query_row(
+            .prepare_cached(
                 "SELECT 1 FROM damage_events WHERE source_file=? AND source_offset=? LIMIT 1",
-                params![source, source_offset],
-                |_| Ok(()),
             )
+            .map_err(|error| error.to_string())?
+            .query_row(params![source, source_offset], |_| Ok(()))
             .optional()
             .map_err(|error| error.to_string())?
             .is_some();
@@ -2693,14 +2710,16 @@ fn record_damage_event_impl(
     let attack = resolved_attack.as_deref().unwrap_or(attack);
 
     let active = connection
-        .query_row(
+        .prepare_cached(
             "SELECT id,last_damage_at FROM damage_encounters
              WHERE source_file=? AND character_name=? COLLATE NOCASE
                AND mob_name=? COLLATE NOCASE AND outcome='active'
              ORDER BY last_source_offset DESC LIMIT 1",
-            params![source, character, mob_name],
-            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
         )
+        .map_err(|error| error.to_string())?
+        .query_row(params![source, character, mob_name], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })
         .optional()
         .map_err(|error| error.to_string())?;
     let mut encounter_id = active.as_ref().map(|value| value.0);
@@ -2750,24 +2769,25 @@ fn record_damage_event_impl(
         None
     };
     let created = connection
-        .execute(
+        .prepare_cached(
             "INSERT OR IGNORE INTO damage_events(
                 encounter_id,happened_at,damage_type,attack_kind,damage,raw_line,source_file,
                 source_offset,weapon_loadout_id,attacker_name
              ) VALUES(?,?,?,?,?,?,?,?,?,?)",
-            params![
-                encounter_id,
-                happened_at_text,
-                damage_type,
-                attack,
-                amount as i64,
-                raw,
-                source,
-                source_offset,
-                weapon_loadout_id,
-                attacker_name
-            ],
         )
+        .map_err(|error| error.to_string())?
+        .execute(params![
+            encounter_id,
+            happened_at_text,
+            damage_type,
+            attack,
+            amount as i64,
+            raw,
+            source,
+            source_offset,
+            weapon_loadout_id,
+            attacker_name
+        ])
         .map_err(|error| error.to_string())?;
     if created > 0 {
         let melee = if damage_type == "melee" {
@@ -2781,22 +2801,23 @@ fn record_damage_event_impl(
             0
         };
         connection
-            .execute(
+            .prepare_cached(
                 "UPDATE damage_encounters SET
                     last_damage_at=?,last_source_offset=?,
                     total_damage=total_damage+?,melee_damage=melee_damage+?,
                     spell_damage=spell_damage+?,hit_count=hit_count+1,max_hit=MAX(max_hit,?)
                  WHERE id=?",
-                params![
-                    happened_at.to_string(),
-                    source_offset,
-                    amount as i64,
-                    melee,
-                    spell,
-                    amount as i64,
-                    encounter_id
-                ],
             )
+            .map_err(|error| error.to_string())?
+            .execute(params![
+                happened_at.to_string(),
+                source_offset,
+                amount as i64,
+                melee,
+                spell,
+                amount as i64,
+                encounter_id
+            ])
             .map_err(|error| error.to_string())?;
     }
     Ok(created)
@@ -3256,13 +3277,14 @@ fn process_log_batch(
         let text = String::from_utf8_lossy(line_bytes);
         let line = text.trim_end_matches(['\r', '\n']);
         let parse_started = metrics.as_ref().map(|_| Instant::now());
-        let event = parse_log_event(line, &character);
+        let envelope = parse_envelope(line);
+        let event = envelope.and_then(|(at, body)| parse_event_body(at, body, &character));
         if let (Some(batch), Some(start)) = (metrics.as_mut(), parse_started) {
             batch.parse += start.elapsed();
             batch.lines += 1;
             if event.is_some() {
                 batch.recognized += 1;
-            } else if crate::domain::log_events::parse_envelope(line).is_some() {
+            } else if envelope.is_some() {
                 batch.ignored += 1;
             } else {
                 batch.malformed += 1;
@@ -3300,13 +3322,13 @@ fn process_log_batch(
             batch.apply += start.elapsed();
         }
         if !purged {
-            if let Some(tracker) = dot_tracker.as_deref_mut() {
+            if let (Some(tracker), Some(envelope)) = (dot_tracker.as_deref_mut(), envelope) {
                 let dot_started = metrics.as_ref().map(|_| Instant::now());
-                let dot_changed = tracker.process_line(
+                let dot_changed = tracker.process_envelope(
                     &transaction,
                     &source_file,
                     line_offset as i64,
-                    line,
+                    envelope,
                     &character,
                     event.as_ref(),
                 )? > 0;

@@ -27,6 +27,28 @@ pub struct DamageMeterSnapshot {
     pub(super) direct_spells: Vec<MeterDirectSpellTotal>,
 }
 
+pub fn load_momentum(database: &Database, id: i64) -> Result<Vec<MeterDamageBucket>, String> {
+    let connection = database.connect().map_err(|error| error.to_string())?;
+    let mut statement = connection.prepare(
+        "SELECT e.happened_at,COALESCE(e.attacker_name,f.character_name,'Unknown'),SUM(e.damage)
+         FROM damage_events e JOIN damage_encounters f ON f.id=e.encounter_id
+         WHERE e.encounter_id=? AND e.happened_at>=datetime(f.last_damage_at,'-35 seconds')
+         GROUP BY e.happened_at,COALESCE(e.attacker_name,f.character_name,'Unknown') COLLATE NOCASE
+         ORDER BY e.happened_at"
+    ).map_err(|error|error.to_string())?;
+    let rows = statement
+        .query_map([id], |row| {
+            Ok(MeterDamageBucket {
+                happened_at: row.get(0)?,
+                attacker: row.get(1)?,
+                damage: row.get(2)?,
+            })
+        })
+        .map_err(|error| error.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string())
+}
+
 pub fn load(
     database: &Database,
     id: i64,

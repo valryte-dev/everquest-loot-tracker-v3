@@ -9,10 +9,11 @@ use chrono::{Duration as ChronoDuration, NaiveDateTime};
 use rusqlite::Connection;
 use serde_json::json;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fs::{self, OpenOptions},
     hint::black_box,
     io::Write,
+    sync::mpsc,
     time::{Duration, Instant},
 };
 
@@ -221,6 +222,7 @@ fn mixed_live_ingestion_baseline() {
     let batch_rounds = setting("ELT_BENCH_BATCH_ROUNDS", 10, 1, 1000);
     let offered_rate = setting("ELT_BENCH_RATE", 0, 0, 20_000);
     let overlap = std::env::var("ELT_BENCH_OVERLAP").as_deref() == Ok("1");
+    let concurrent = std::env::var("ELT_BENCH_ASYNC").as_deref() == Ok("1");
     let lines = rounds * LINES_PER_FIGHT;
     let sample = fixture(0, 1, overlap);
     let envelope_start = Instant::now();
@@ -254,38 +256,101 @@ fn mixed_live_ingestion_baseline() {
     let start = Instant::now();
     let mut service = Duration::ZERO;
     let mut waits = Vec::new();
-    for first in (0..rounds).step_by(batch_rounds) {
-        let count = batch_rounds.min(rounds - first);
-        if offered_rate != 0 {
-            let deadline =
-                Duration::from_secs_f64((first * LINES_PER_FIGHT) as f64 / offered_rate as f64);
-            if let Some(remaining) = deadline.checked_sub(start.elapsed()) {
-                std::thread::sleep(remaining);
+    if concurrent {
+        // An independent producer keeps appending even when the consumer is
+        // busy. Markers record the instant each append was fully available.
+        std::thread::scope(|scope| {
+            let (tx, rx) = mpsc::channel();
+            scope.spawn(move || {
+                let mut end = 0_u64;
+                for first in (0..rounds).step_by(batch_rounds) {
+                    let count = batch_rounds.min(rounds - first);
+                    if offered_rate != 0 {
+                        let deadline = Duration::from_secs_f64(
+                            (first * LINES_PER_FIGHT) as f64 / offered_rate as f64,
+                        );
+                        if let Some(remaining) = deadline.checked_sub(start.elapsed()) {
+                            std::thread::sleep(remaining);
+                        }
+                    }
+                    let content = fixture(first, count, overlap);
+                    writer.write_all(content.as_bytes()).unwrap();
+                    writer.flush().unwrap();
+                    end += content.len() as u64;
+                    if tx.send((end, Instant::now())).is_err() {
+                        return;
+                    }
+                }
+            });
+            let mut markers = VecDeque::new();
+            let mut disconnected = false;
+            loop {
+                if markers.is_empty() && !disconnected {
+                    match rx.recv() {
+                        Ok(marker) => markers.push_back(marker),
+                        Err(_) => disconnected = true,
+                    }
+                }
+                while let Ok(marker) = rx.try_recv() {
+                    markers.push_back(marker);
+                }
+                if markers.is_empty() && disconnected {
+                    break;
+                }
+                let processing = Instant::now();
+                process_log_internal(
+                    &database,
+                    &log,
+                    &mut offsets,
+                    &mut last_mob,
+                    Some(&mut tracker),
+                )
+                .unwrap();
+                let committed = Instant::now();
+                service += committed.duration_since(processing);
+                while markers
+                    .front()
+                    .is_some_and(|(end, _)| *end <= offsets[&log])
+                {
+                    let (_, available) = markers.pop_front().unwrap();
+                    waits.push(committed.saturating_duration_since(available));
+                }
             }
-        }
-        let content = fixture(first, count, overlap);
-        writer.write_all(content.as_bytes()).unwrap();
-        writer.flush().unwrap();
-        let available = Instant::now();
-        let mut changed = false;
-        loop {
-            let changes = process_log_internal(
-                &database,
-                &log,
-                &mut offsets,
-                &mut last_mob,
-                Some(&mut tracker),
-            )
-            .unwrap();
-            changed |= changes.any;
-            if !changes.backlog {
-                break;
+        });
+    } else {
+        for first in (0..rounds).step_by(batch_rounds) {
+            let count = batch_rounds.min(rounds - first);
+            if offered_rate != 0 {
+                let deadline =
+                    Duration::from_secs_f64((first * LINES_PER_FIGHT) as f64 / offered_rate as f64);
+                if let Some(remaining) = deadline.checked_sub(start.elapsed()) {
+                    std::thread::sleep(remaining);
+                }
             }
+            let content = fixture(first, count, overlap);
+            writer.write_all(content.as_bytes()).unwrap();
+            writer.flush().unwrap();
+            let available = Instant::now();
+            let mut changed = false;
+            loop {
+                let changes = process_log_internal(
+                    &database,
+                    &log,
+                    &mut offsets,
+                    &mut last_mob,
+                    Some(&mut tracker),
+                )
+                .unwrap();
+                changed |= changes.any;
+                if !changes.backlog {
+                    break;
+                }
+            }
+            assert!(changed);
+            let elapsed = available.elapsed();
+            service += elapsed;
+            waits.push(elapsed);
         }
-        assert!(changed);
-        let elapsed = available.elapsed();
-        service += elapsed;
-        waits.push(elapsed);
     }
     let wall_seconds = start.elapsed().as_secs_f64();
     let file_size = fs::metadata(&log).unwrap().len();
@@ -362,7 +427,7 @@ fn mixed_live_ingestion_baseline() {
         json!({
             "profile": if cfg!(debug_assertions) {"debug"} else {"release"},
         "rounds":rounds,"lines":lines,"recognized":recognized,"fileBytes":file_size,"databaseBytes":database_bytes,
-            "batchRounds":batch_rounds,"offeredLinesPerSecond":offered_rate,
+            "batchRounds":batch_rounds,"offeredLinesPerSecond":offered_rate,"independentProducer":concurrent,
             "envelopeLinesPerSecond":lines as f64/envelope_seconds,
             "parserLinesPerSecond":lines as f64/parser_seconds,
             "serviceLinesPerSecond":lines as f64/service.as_secs_f64(),

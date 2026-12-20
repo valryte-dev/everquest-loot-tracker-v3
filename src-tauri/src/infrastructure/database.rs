@@ -144,10 +144,6 @@ impl Database {
         Ok(connection)
     }
 
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
     pub fn writer_guard(&self) -> MutexGuard<'_, ()> {
         self.writer_gate
             .lock()

@@ -1,4 +1,4 @@
-import type {ClericHealCall,DamageEncounter,DamageEvent} from "../../shared/contracts";
+import type {ClericHealCall,DamageEncounter,MeterDamageBucket} from "../../shared/contracts";
 
 export interface LiveDpsPoint { second:number; group:number; me:number }
 export interface DamageBurstPoint { second:number; group:number; me:number }
@@ -18,6 +18,11 @@ export function damageEncounterSnapshotChanged(
    ||page.hitCount!==row.hitCount
    ||(page.incomingDamage||0)!==(row.incomingDamage||0)
    ||(page.incomingHitCount||0)!==(row.incomingHitCount||0)
+   ||(page.procCount||0)!==(row.procCount||0)
+   ||(page.dotDamage||0)!==(row.dotDamage||0)
+   ||(page.totalProcDamage||0)!==(row.totalProcDamage||0)
+   ||page.trackedSpells?.[0]?.id!==row.trackedSpells?.[0]?.id
+   ||page.mobName!==row.mobName
    ||page.outcome!==row.outcome;
  });
 }
@@ -59,7 +64,7 @@ export function stabilizeEncounterArchive(
 }
 
 export function buildLiveDpsSeries(
- events:DamageEvent[],
+ events:MeterDamageBucket[],
  character:string,
  startedAt:string,
  endSecond:number,
@@ -67,13 +72,25 @@ export function buildLiveDpsSeries(
  rollingWindow=5,
 ):LiveDpsPoint[]{
  const end=Math.max(0,Math.floor(endSecond)),start=Math.max(0,end-horizon),origin=timestamp(startedAt);
- const timed=events.map(event=>({event,second:Math.max(0,(timestamp(event.happenedAt)-origin)/1000)}));
+ const window=Math.max(1,Math.floor(rollingWindow)),firstNeeded=Math.max(0,start-window+1),mine=character.toLowerCase();
+ const buckets=new Map<number,{group:number;me:number}>();
+ for(const event of events){
+  // A fractional timestamp contributes at the first integer second at or after it.
+  const second=Math.ceil(Math.max(0,(timestamp(event.happenedAt)-origin)/1000));
+  if(second<firstNeeded||second>end)continue;
+  const bucket=buckets.get(second)||{group:0,me:0};
+  bucket.group+=event.damage;if(event.attacker.toLowerCase()===mine)bucket.me+=event.damage;
+  buckets.set(second,bucket);
+ }
+ let group=0,me=0;
+ const add=(second:number,multiplier:number)=>{const bucket=buckets.get(second);if(bucket){group+=bucket.group*multiplier;me+=bucket.me*multiplier}};
+ for(let second=firstNeeded;second<start;second++)add(second,1);
  return Array.from({length:end-start+1},(_,index)=>{
-  const second=start+index,lower=second-rollingWindow,windowEvents=timed.filter(value=>value.second>lower&&value.second<=second);
-  const divisor=Math.max(1,Math.min(rollingWindow,second+1));
-  const group=windowEvents.reduce((sum,value)=>sum+value.event.damage,0)/divisor;
-  const me=windowEvents.filter(value=>value.event.attacker.toLowerCase()===character.toLowerCase()).reduce((sum,value)=>sum+value.event.damage,0)/divisor;
-  return{second,group,me};
+  const second=start+index;
+  if(index>0)add(second-window,-1);
+  add(second,1);
+  const divisor=Math.max(1,Math.min(window,second+1));
+  return{second,group:group/divisor,me:me/divisor};
  });
 }
 
@@ -84,7 +101,7 @@ export function dpsMomentum(points:LiveDpsPoint[],key:"group"|"me"):"rising"|"st
 }
 
 export function buildDamageBurstSeries(
- events:DamageEvent[],
+ events:MeterDamageBucket[],
  character:string,
  startedAt:string,
  endSecond:number,

@@ -64,14 +64,11 @@ fn preferred_release_asset(release: &Value, platform: &str) -> Option<(String, S
 }
 
 pub fn start_update_check(
-    database_path: PathBuf,
+    database: Database,
     app_handle: tauri::AppHandle,
     revision: Arc<AtomicU64>,
 ) {
     thread::spawn(move || {
-        let Ok(database) = Database::open(database_path) else {
-            return;
-        };
         if update_check_is_recent(&database) {
             return;
         }
@@ -83,14 +80,11 @@ pub fn start_update_check(
 }
 
 pub fn start_market_refresh(
-    database_path: PathBuf,
+    database: Database,
     app_handle: tauri::AppHandle,
     revision: Arc<AtomicU64>,
 ) {
     thread::spawn(move || {
-        let Ok(database) = Database::open(database_path) else {
-            return;
-        };
         let recent = database.connect().ok().and_then(|connection| {
             connection.query_row(
                 "SELECT MAX(fetched_at) FROM item_market_values WHERE server='Green' COLLATE NOCASE AND is_manual=0",
@@ -103,18 +97,21 @@ pub fn start_market_refresh(
             return;
         }
         let result = refresh_market(&database);
-        if let Ok(connection) = database.connect() {
-            let (level, message) = match &result {
-                Ok(value) => (
-                    "info",
-                    format!("PigParse market refresh loaded {} records", value["count"]),
-                ),
-                Err(error) => ("error", format!("PigParse market refresh failed: {error}")),
-            };
-            let _ = connection.execute(
-                "INSERT INTO application_logs(level,area,message) VALUES(?, 'market', ?)",
-                params![level, message],
-            );
+        {
+            let _writer_guard = database.writer_guard();
+            if let Ok(connection) = database.connect() {
+                let (level, message) = match &result {
+                    Ok(value) => (
+                        "info",
+                        format!("PigParse market refresh loaded {} records", value["count"]),
+                    ),
+                    Err(error) => ("error", format!("PigParse market refresh failed: {error}")),
+                };
+                let _ = connection.execute(
+                    "INSERT INTO application_logs(level,area,message) VALUES(?, 'market', ?)",
+                    params![level, message],
+                );
+            }
         }
         if result.is_ok() {
             revision.fetch_add(1, Ordering::Relaxed);
@@ -142,8 +139,10 @@ pub fn check_for_update(database: &Database) -> Result<Value, String> {
                 .map_err(err)
         });
 
-    let connection = database.connect().map_err(|error| error.to_string())?;
-    match response {
+    let _writer_guard = database.writer_guard();
+    let mut db_connection = database.connect().map_err(|error| error.to_string())?;
+    let connection = db_connection.transaction().map_err(sql)?;
+    let result = match response {
         Ok(release) => {
             let tag = release
                 .get("tag_name")
@@ -212,7 +211,9 @@ pub fn check_for_update(database: &Database) -> Result<Value, String> {
                 .map_err(sql)?;
             Ok(json!({"available": false, "error": message}))
         }
-    }
+    };
+    connection.commit().map_err(sql)?;
+    result
 }
 
 fn update_check_is_recent(database: &Database) -> bool {
@@ -265,6 +266,7 @@ pub fn refresh_market(database: &Database) -> Result<Value, String> {
         return Err("PigParse returned no market values".into());
     }
     let now = Local::now().to_rfc3339();
+    let _writer_guard = database.writer_guard();
     let mut c = database.connect().map_err(|e| e.to_string())?;
     let tx = c.transaction().map_err(sql)?;
     tx.execute(
@@ -371,6 +373,7 @@ fn upload_files(database: &Database, files: Vec<Value>) -> Result<Value, String>
         .as_deref()
         .and_then(|v| serde_json::from_str::<Value>(v).ok())
         .and_then(|v| v.get("token").and_then(Value::as_str).map(str::to_owned));
+    drop(c);
     let client = Client::builder()
         .timeout(Duration::from_secs(45))
         .build()
@@ -398,6 +401,9 @@ fn upload_files(database: &Database, files: Vec<Value>) -> Result<Value, String>
     let url = text(&value, "url");
     let stored = json!({"token":text(&value,"token"),"url":url,"expires":text(&value,"expires")})
         .to_string();
+    let _writer_guard = database.writer_guard();
+    let mut db_connection = database.connect().map_err(|e| e.to_string())?;
+    let c = db_connection.transaction().map_err(sql)?;
     c.execute("INSERT INTO app_settings(key,value) VALUES('planner_import_claim',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[stored]).map_err(sql)?;
     c.execute("INSERT INTO app_settings(key,value) VALUES('planner_import_url',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[&url]).map_err(sql)?;
     for file in &files {
@@ -407,6 +413,7 @@ fn upload_files(database: &Database, files: Vec<Value>) -> Result<Value, String>
         )
         .map_err(sql)?;
     }
+    c.commit().map_err(sql)?;
     Ok(json!({"url":url,"files":files.len()}))
 }
 
@@ -602,7 +609,7 @@ fn database_path(database: &Database) -> Result<PathBuf, String> {
     Ok(PathBuf::from(path))
 }
 
-pub fn start_web(database_path: PathBuf) {
+pub fn start_web(db: Database) {
     thread::spawn(move || {
         let Some((server, base_url)) = (8765..=8795).find_map(|port| {
             Server::http(("127.0.0.1", port))
@@ -611,13 +618,16 @@ pub fn start_web(database_path: PathBuf) {
         }) else {
             return;
         };
-        if let Ok(db) = Database::open(&database_path) {
-            if let Ok(c) = db.connect() {
-                let _ = c.execute(
-                    "INSERT INTO app_settings(key,value) VALUES('web_url',?1)
+        {
+            {
+                let _writer_guard = db.writer_guard();
+                if let Ok(c) = db.connect() {
+                    let _ = c.execute(
+                        "INSERT INTO app_settings(key,value) VALUES('web_url',?1)
                      ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                    [&base_url],
-                );
+                        [&base_url],
+                    );
+                }
             }
             for request in server.incoming_requests() {
                 match web_route(request.url()) {

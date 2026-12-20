@@ -614,6 +614,16 @@ pub fn parse_envelope(line: &str) -> Option<(NaiveDateTime, &str)> {
 
 pub fn parse_log_event(line: &str, active_character: &str) -> Option<LogEvent> {
     let (happened_at, body) = parse_envelope(line)?;
+    parse_event_body(happened_at, body, active_character)
+}
+
+/// The runtime already parses the common envelope for spell tracking; reuse it
+/// instead of parsing the timestamp independently for every consumer.
+pub(crate) fn parse_event_body(
+    happened_at: NaiveDateTime,
+    body: &str,
+    active_character: &str,
+) -> Option<LogEvent> {
     if let Some(phase) = quake_phase(body) {
         return Some(LogEvent::Quake { happened_at, phase });
     }
