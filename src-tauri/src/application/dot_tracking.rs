@@ -470,10 +470,18 @@ impl DotTracker {
 
         match event {
             Some(LogEvent::MobSlain { mob_name, .. }) => {
-                changed += finish_target(connection, source, mob_name, happened_at, "slain")?;
+                changed += finish_target(
+                    connection,
+                    source,
+                    source_offset,
+                    mob_name,
+                    happened_at,
+                    "slain",
+                )?;
             }
             Some(LogEvent::PlayerDeath { .. }) => {
-                changed += finish_character(connection, source, character, happened_at)?;
+                changed +=
+                    finish_character(connection, source, source_offset, character, happened_at)?;
             }
             _ => {}
         }
@@ -665,6 +673,12 @@ fn land_dot(
     tick_interval_seconds: u32,
     tick_count: u32,
 ) -> Result<(usize, i64), String> {
+    if let Some(id) = connection.query_row(
+        "SELECT id FROM dot_applications WHERE source_file=? AND source_offset=? AND spell_name=? COLLATE NOCASE",
+        params![source,source_offset,spell_name], |row| row.get(0),
+    ).optional().map_err(|error|error.to_string())? {
+        return Ok((0,id));
+    }
     let encounter_id = ensure_encounter(
         connection,
         source,
@@ -754,6 +768,9 @@ fn record_unattributed_landing(
     spell_name: &str,
     source_name: Option<&str>,
 ) -> Result<usize, String> {
+    if spell_activity_exists(connection, source, source_offset, spell_name)? {
+        return Ok(0);
+    }
     let encounter_id = ensure_encounter(
         connection,
         source,
@@ -793,6 +810,9 @@ fn record_confirmed_landing(
     tick_interval_seconds: u32,
     tick_count: Option<u32>,
 ) -> Result<usize, String> {
+    if spell_activity_exists(connection, source, source_offset, spell_name)? {
+        return Ok(0);
+    }
     let mut changed = 0;
     let dot_application_id =
         if let (Some(damage_per_tick), Some(tick_count)) = (damage_per_tick, tick_count) {
@@ -846,6 +866,18 @@ fn record_confirmed_landing(
         source_name,
     )?;
     Ok(changed)
+}
+
+fn spell_activity_exists(
+    connection: &rusqlite::Connection,
+    source: &str,
+    source_offset: i64,
+    spell_name: &str,
+) -> Result<bool, String> {
+    connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM combat_spell_activity WHERE source_file=? AND landing_source_offset=? AND spell_name=? COLLATE NOCASE)",
+        params![source,source_offset,spell_name], |row|row.get(0),
+    ).map_err(|error|error.to_string())
 }
 #[allow(clippy::too_many_arguments)]
 fn record_spell_activity(
@@ -1103,26 +1135,28 @@ fn disable_duplicate_inference(
 fn finish_target(
     connection: &rusqlite::Connection,
     source: &str,
+    source_offset: i64,
     mob: &str,
     at: NaiveDateTime,
     status: &str,
 ) -> Result<usize, String> {
     connection.execute(
-        "UPDATE dot_applications SET status=?,ended_at=? WHERE source_file=? AND target_name=? COLLATE NOCASE AND status='active'",
-        params![status,at.to_string(),source,mob],
+        "UPDATE dot_applications SET status=?,ended_at=? WHERE source_file=? AND target_name=? COLLATE NOCASE AND status='active' AND source_offset<=?",
+        params![status,at.to_string(),source,mob,source_offset],
     ).map_err(|error| error.to_string())
 }
 
 fn finish_character(
     connection: &rusqlite::Connection,
     source: &str,
+    source_offset: i64,
     character: &str,
     at: NaiveDateTime,
 ) -> Result<usize, String> {
     connection.execute(
         "UPDATE dot_applications SET status='playerDeath',ended_at=? WHERE status='active' AND source_file=?
-         AND encounter_id IN (SELECT id FROM damage_encounters WHERE character_name=? COLLATE NOCASE)",
-        params![at.to_string(),source,character],
+         AND encounter_id IN (SELECT id FROM damage_encounters WHERE character_name=? COLLATE NOCASE) AND source_offset<=?",
+        params![at.to_string(),source,character,source_offset],
     ).map_err(|error| error.to_string())
 }
 

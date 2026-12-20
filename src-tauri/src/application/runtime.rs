@@ -3,7 +3,9 @@ use crate::{
         combat_metrics::{insert_or_get_damage_encounter, record_combat_attempt_start},
         data,
         dot_tracking::DotTracker,
-        eq_time, ingestion_metrics, quakes, services,
+        eq_time, ingestion_metrics,
+        log_batch::{read_complete_record, HistoryBudget},
+        quakes, services,
         system_tasks::TaskRegistry,
     },
     domain::log_events::{parse_log_event, ChatChannel, GroupChangeKind, LogEvent},
@@ -18,7 +20,7 @@ use serde_json::json;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs::{self, File},
-    io::{BufRead, BufReader, Read, Seek, SeekFrom},
+    io::{BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -1423,6 +1425,37 @@ fn scan_history_directory(
 }
 
 fn scan_history_file(database: &Database, path: &Path) -> Result<usize, String> {
+    drain_history_batches(database, path, |end| {
+        scan_history_batch(database, path, end)
+    })
+}
+
+fn drain_history_batches(
+    database: &Database,
+    path: &Path,
+    mut batch: impl FnMut(u64) -> Result<(usize, bool), String>,
+) -> Result<usize, String> {
+    let end = fs::metadata(path).map_err(|error| error.to_string())?.len();
+    let mut total = 0;
+    loop {
+        let (inserted, more) = batch(end)?;
+        total += inserted;
+        if !more {
+            return Ok(total);
+        }
+        // The batch returned after committing and dropping the writer guard.
+        // Yield for live and interactive writes, without starving history forever.
+        thread::sleep(Duration::from_millis(
+            if should_defer_maintenance(database) {
+                25
+            } else {
+                5
+            },
+        ));
+    }
+}
+
+fn scan_history_batch(database: &Database, path: &Path, end: u64) -> Result<(usize, bool), String> {
     let character = character_from_log(path).unwrap_or_else(|| "Unknown".into());
     let source = path.display().to_string();
     let mut file = File::open(path).map_err(|error| error.to_string())?;
@@ -1439,25 +1472,26 @@ fn scan_history_file(database: &Database, path: &Path) -> Result<usize, String> 
         .map_err(|error| error.to_string())?
         .unwrap_or(0);
     let mut line_offset = if size < saved_offset { 0 } else { saved_offset };
-    if size == line_offset {
-        return Ok(0);
+    let end = end.min(size);
+    if line_offset >= end {
+        return Ok((0, false));
     }
 
     file.seek(SeekFrom::Start(line_offset))
         .map_err(|error| error.to_string())?;
-    let mut reader = BufReader::new(file);
+    let mut reader = BufReader::new(file.take(end - line_offset));
     let transaction = connection
         .transaction()
         .map_err(|error| error.to_string())?;
     let mut inserted = 0;
     let mut line_bytes = Vec::new();
-    loop {
-        line_bytes.clear();
-        let bytes_read = reader
-            .read_until(b'\n', &mut line_bytes)
-            .map_err(|error| error.to_string())?;
-        if bytes_read == 0 || !line_bytes.ends_with(b"\n") {
-            break;
+    let mut budget = HistoryBudget::new(line_offset);
+    let mut more = false;
+    while let Some(record) =
+        read_complete_record(&mut reader, &mut line_bytes).map_err(|error| error.to_string())?
+    {
+        if record.oversized {
+            tracing::warn!(source_file=%source, line_offset, bytes=record.bytes, "oversized history record skipped");
         }
         let text = String::from_utf8_lossy(&line_bytes);
         let line = text.trim_end_matches(['\r', '\n']);
@@ -1471,7 +1505,11 @@ fn scan_history_file(database: &Database, path: &Path) -> Result<usize, String> 
                 &event,
             )?;
         }
-        line_offset += bytes_read as u64;
+        line_offset += record.bytes;
+        if budget.record(line_offset) {
+            more = line_offset < end;
+            break;
+        }
     }
     transaction
         .execute(
@@ -1486,12 +1524,14 @@ fn scan_history_file(database: &Database, path: &Path) -> Result<usize, String> 
         )
         .map_err(|error| error.to_string())?;
     transaction.commit().map_err(|error| error.to_string())?;
-    Ok(inserted)
+    Ok((inserted, more))
 }
 
 fn scan_experience_backfill_file(database: &Database, path: &Path) -> Result<usize, String> {
     let mut unused_group = HashSet::new();
-    scan_experience_backfill_batch(database, path, &mut unused_group, false)
+    drain_history_batches(database, path, |end| {
+        scan_experience_backfill_batch(database, path, &mut unused_group, false, end)
+    })
 }
 
 fn scan_experience_backfill_file_with_group(
@@ -1499,7 +1539,13 @@ fn scan_experience_backfill_file_with_group(
     path: &Path,
     group: &mut HashSet<String>,
 ) -> Result<usize, String> {
-    scan_experience_backfill_batch(database, path, group, true)
+    let end = fs::metadata(path).map_err(|error| error.to_string())?.len();
+    let before = group.clone();
+    let result = scan_experience_backfill_batch(database, path, group, true, end);
+    if result.is_err() {
+        *group = before;
+    }
+    result.map(|(inserted, _)| inserted)
 }
 
 fn scan_experience_backfill_batch(
@@ -1507,8 +1553,8 @@ fn scan_experience_backfill_batch(
     path: &Path,
     historical_group: &mut HashSet<String>,
     track_group: bool,
-) -> Result<usize, String> {
-    const MAX_BATCH_BYTES: u64 = 4 * 1024 * 1024;
+    end: u64,
+) -> Result<(usize, bool), String> {
     let character = character_from_log(path).unwrap_or_else(|| "Unknown".into());
     let source = path.display().to_string();
     let mut file = File::open(path).map_err(|error| error.to_string())?;
@@ -1525,26 +1571,26 @@ fn scan_experience_backfill_batch(
         .map_err(|error| error.to_string())?
         .unwrap_or(0);
     let mut line_offset = if size < saved_offset { 0 } else { saved_offset };
-    let batch_start = line_offset;
-    if size == line_offset {
-        return Ok(0);
+    let end = end.min(size);
+    if line_offset >= end {
+        return Ok((0, false));
     }
 
     file.seek(SeekFrom::Start(line_offset))
         .map_err(|error| error.to_string())?;
-    let mut reader = BufReader::new(file);
+    let mut reader = BufReader::new(file.take(end - line_offset));
     let transaction = connection
         .transaction()
         .map_err(|error| error.to_string())?;
     let mut inserted = 0;
     let mut line_bytes = Vec::new();
-    loop {
-        line_bytes.clear();
-        let bytes_read = reader
-            .read_until(b'\n', &mut line_bytes)
-            .map_err(|error| error.to_string())?;
-        if bytes_read == 0 || !line_bytes.ends_with(b"\n") {
-            break;
+    let mut budget = HistoryBudget::new(line_offset);
+    let mut more = false;
+    while let Some(record) =
+        read_complete_record(&mut reader, &mut line_bytes).map_err(|error| error.to_string())?
+    {
+        if record.oversized {
+            tracing::warn!(source_file=%source,line_offset,bytes=record.bytes,"oversized experience record skipped");
         }
         let text = String::from_utf8_lossy(&line_bytes);
         let line = text.trim_end_matches(['\r', '\n']);
@@ -1606,8 +1652,9 @@ fn scan_experience_backfill_batch(
                 _ => {}
             }
         }
-        line_offset += bytes_read as u64;
-        if line_offset.saturating_sub(batch_start) >= MAX_BATCH_BYTES {
+        line_offset += record.bytes;
+        if budget.record(line_offset) {
+            more = line_offset < end;
             break;
         }
     }
@@ -1625,10 +1672,20 @@ fn scan_experience_backfill_batch(
         )
         .map_err(|error| error.to_string())?;
     transaction.commit().map_err(|error| error.to_string())?;
-    Ok(inserted)
+    Ok((inserted, more))
 }
 
 fn scan_death_report_file(database: &Database, path: &Path) -> Result<usize, String> {
+    drain_history_batches(database, path, |end| {
+        scan_death_report_batch(database, path, end)
+    })
+}
+
+fn scan_death_report_batch(
+    database: &Database,
+    path: &Path,
+    end: u64,
+) -> Result<(usize, bool), String> {
     const CONTEXT_LINES: usize = 30;
 
     let character = character_from_log(path).unwrap_or_else(|| "Unknown".into());
@@ -1655,28 +1712,30 @@ fn scan_death_report_file(database: &Database, path: &Path) -> Result<usize, Str
     while context.len() > CONTEXT_LINES {
         context.pop_front();
     }
-    if size == line_offset {
-        return Ok(0);
+    let end = end.min(size);
+    if line_offset >= end {
+        return Ok((0, false));
     }
 
     file.seek(SeekFrom::Start(line_offset))
         .map_err(|error| error.to_string())?;
-    let mut reader = BufReader::new(file);
+    let mut reader = BufReader::new(file.take(end - line_offset));
     let transaction = connection
         .transaction()
         .map_err(|error| error.to_string())?;
     let mut inserted = 0;
     let mut line_bytes = Vec::new();
-    loop {
-        line_bytes.clear();
-        let bytes_read = reader
-            .read_until(b'\n', &mut line_bytes)
-            .map_err(|error| error.to_string())?;
-        if bytes_read == 0 || !line_bytes.ends_with(b"\n") {
-            break;
-        }
+    let mut budget = HistoryBudget::new(line_offset);
+    let mut more = false;
+    while let Some(record) =
+        read_complete_record(&mut reader, &mut line_bytes).map_err(|error| error.to_string())?
+    {
         let text = String::from_utf8_lossy(&line_bytes);
-        let line = text.trim_end_matches(['\r', '\n']).to_owned();
+        let line = if record.oversized {
+            format!("[Oversized log record: {} bytes]", record.bytes)
+        } else {
+            text.trim_end_matches(['\r', '\n']).to_owned()
+        };
         if let Some(LogEvent::PlayerDeath {
             happened_at,
             killer_name,
@@ -1716,7 +1775,11 @@ fn scan_death_report_file(database: &Database, path: &Path) -> Result<usize, Str
         while context.len() > CONTEXT_LINES {
             context.pop_front();
         }
-        line_offset += bytes_read as u64;
+        line_offset += record.bytes;
+        if budget.record(line_offset) {
+            more = line_offset < end;
+            break;
+        }
     }
 
     let context_json = serde_json::to_string(&context.iter().cloned().collect::<Vec<_>>())
@@ -1736,7 +1799,7 @@ fn scan_death_report_file(database: &Database, path: &Path) -> Result<usize, Str
         )
         .map_err(|error| error.to_string())?;
     transaction.commit().map_err(|error| error.to_string())?;
-    Ok(inserted)
+    Ok((inserted, more))
 }
 
 fn scan_damage_file(database: &Database, path: &Path) -> Result<usize, String> {
@@ -1756,6 +1819,24 @@ fn scan_damage_file_internal(
     path: &Path,
     mut dot_tracker: Option<&mut DotTracker>,
 ) -> Result<usize, String> {
+    drain_history_batches(database, path, |end| {
+        let checkpoint = dot_tracker.as_ref().map(|tracker| tracker.checkpoint());
+        let result = scan_damage_batch(database, path, end, dot_tracker.as_deref_mut());
+        if result.is_err() {
+            if let (Some(tracker), Some(checkpoint)) = (dot_tracker.as_deref_mut(), checkpoint) {
+                tracker.restore(checkpoint);
+            }
+        }
+        result
+    })
+}
+
+fn scan_damage_batch(
+    database: &Database,
+    path: &Path,
+    end: u64,
+    mut dot_tracker: Option<&mut DotTracker>,
+) -> Result<(usize, bool), String> {
     let character = character_from_log(path).unwrap_or_else(|| "Unknown".into());
     let source = path.display().to_string();
     let mut file = File::open(path).map_err(|error| error.to_string())?;
@@ -1772,13 +1853,14 @@ fn scan_damage_file_internal(
         .map_err(|error| error.to_string())?
         .unwrap_or(0);
     let mut line_offset = if size < saved_offset { 0 } else { saved_offset };
-    if size == line_offset {
-        return Ok(0);
+    let end = end.min(size);
+    if line_offset >= end {
+        return Ok((0, false));
     }
 
     file.seek(SeekFrom::Start(line_offset))
         .map_err(|error| error.to_string())?;
-    let mut reader = BufReader::new(file);
+    let mut reader = BufReader::new(file.take(end - line_offset));
     let transaction = connection
         .transaction()
         .map_err(|error| error.to_string())?;
@@ -1786,13 +1868,16 @@ fn scan_damage_file_internal(
         load_suppressed_combat_ranges(&transaction, &source, line_offset as i64)?;
     let mut inserted = 0;
     let mut line_bytes = Vec::new();
-    loop {
-        line_bytes.clear();
-        let bytes_read = reader
-            .read_until(b'\n', &mut line_bytes)
-            .map_err(|error| error.to_string())?;
-        if bytes_read == 0 || !line_bytes.ends_with(b"\n") {
-            break;
+    let mut budget = HistoryBudget::new(line_offset);
+    let mut more = false;
+    while let Some(record) =
+        read_complete_record(&mut reader, &mut line_bytes).map_err(|error| error.to_string())?
+    {
+        if record.oversized {
+            tracing::warn!(source_file=%source,line_offset,bytes=record.bytes,"oversized combat record skipped");
+            if let Some(tracker) = dot_tracker.as_deref_mut() {
+                tracker.clear_attribution();
+            }
         }
         let text = String::from_utf8_lossy(&line_bytes);
         let line = text.trim_end_matches(['\r', '\n']);
@@ -1948,7 +2033,7 @@ fn scan_damage_file_internal(
                              WHERE id=(
                                 SELECT id FROM damage_encounters
                                 WHERE source_file=? AND character_name=? COLLATE NOCASE
-                                  AND mob_name=? COLLATE NOCASE AND outcome='active'
+                                  AND mob_name=? COLLATE NOCASE AND outcome='active' AND last_source_offset<=?2
                                 ORDER BY last_source_offset DESC LIMIT 1
                              )",
                             params![
@@ -1966,7 +2051,7 @@ fn scan_damage_file_internal(
                         .execute(
                             "UPDATE damage_encounters
                              SET outcome='playerDeath',ended_at=?,last_source_offset=MAX(last_source_offset,?)
-                             WHERE source_file=? AND character_name=? COLLATE NOCASE AND outcome='active'",
+                             WHERE source_file=? AND character_name=? COLLATE NOCASE AND outcome='active' AND last_source_offset<=?2",
                             params![
                                 happened_at.to_string(),
                                 line_offset as i64,
@@ -1991,7 +2076,11 @@ fn scan_damage_file_internal(
                 )?;
             }
         }
-        line_offset += bytes_read as u64;
+        line_offset += record.bytes;
+        if budget.record(line_offset) {
+            more = line_offset < end;
+            break;
+        }
     }
 
     transaction
@@ -2008,7 +2097,7 @@ fn scan_damage_file_internal(
         )
         .map_err(|error| error.to_string())?;
     transaction.commit().map_err(|error| error.to_string())?;
-    Ok(inserted)
+    Ok((inserted, more))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2158,7 +2247,7 @@ fn record_observed_melee_event_live(
         target_name,
         attack,
         amount,
-        false,
+        true,
         Some(weapon_loadout_id),
     )
 }
@@ -2178,6 +2267,15 @@ fn record_observed_melee_event_impl(
     check_duplicate: bool,
     weapon_loadout_override: Option<Option<i64>>,
 ) -> Result<usize, String> {
+    if check_duplicate {
+        let recorded: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM damage_events WHERE source_file=?1 AND source_offset=?2) OR EXISTS(SELECT 1 FROM damage_received_events WHERE source_file=?1 AND source_offset=?2)",
+            params![source,source_offset], |row| row.get(0),
+        ).map_err(|error|error.to_string())?;
+        if recorded {
+            return Ok(0);
+        }
+    }
     let happened_at_text = happened_at.to_string();
     let (target_is_known, subject_is_known, attacks_active_target, subject_is_active_mob) =
         connection
@@ -2358,7 +2456,7 @@ fn record_incoming_damage_event_live(
         target_name,
         attack,
         amount,
-        false,
+        true,
     )
 }
 
@@ -2520,7 +2618,7 @@ fn record_damage_event_live(
         attack,
         amount,
         damage_type,
-        false,
+        true,
         Some(weapon_loadout_id),
     )
 }
@@ -3057,39 +3155,50 @@ fn process_log_batch(
     let read_started = ingestion_metrics::enabled().then(Instant::now);
     file.seek(SeekFrom::Start(line_offset))
         .map_err(|error| error.to_string())?;
-    let read_limit = (size - line_offset).min(LIVE_BATCH_BYTES);
-    let mut bytes = Vec::with_capacity(read_limit as usize);
-    (&mut file)
-        .take(read_limit)
-        .read_to_end(&mut bytes)
-        .map_err(|error| error.to_string())?;
+    let mut reader = BufReader::with_capacity(16 * 1024, file.take(size - line_offset));
+    let mut bytes = Vec::with_capacity((size - line_offset).min(LIVE_BATCH_BYTES) as usize);
+    let mut record_bytes = Vec::new();
+    let mut read_bytes = 0_u64;
+    let mut read_lines = 0_u64;
+    let mut read_limited = false;
     let mut oversized = 0_u64;
-    if !bytes.contains(&b'\n') {
-        // A malformed overlong record must not force allocation proportional to
-        // the log size. Find its terminator without storing the rest of the line.
-        // An incomplete record is never skipped, even if larger than the cap.
-        let mut reader =
-            BufReader::new(file.take(size.saturating_sub(line_offset + bytes.len() as u64)));
-        let mut scanned = bytes.len() as u64;
-        loop {
-            let chunk = reader.fill_buf().map_err(|error| error.to_string())?;
-            if chunk.is_empty() {
-                return Ok(LiveChangeSet::default());
+    for _ in 0..LIVE_BATCH_LINES {
+        let Some(record) = read_complete_record(&mut reader, &mut record_bytes)
+            .map_err(|error| error.to_string())?
+        else {
+            break;
+        };
+        read_bytes += record.bytes;
+        if record.oversized {
+            if bytes.is_empty() {
+                oversized = record.bytes;
             }
-            if let Some(end) = chunk.iter().position(|byte| *byte == b'\n') {
-                oversized = scanned + end as u64 + 1;
-                break;
-            }
-            let len = chunk.len();
-            scanned += len as u64;
-            reader.consume(len);
+            read_limited = line_offset + bytes.len() as u64 + oversized < size;
+            break;
         }
-        bytes.clear();
+        if !bytes.is_empty() && bytes.len() as u64 + record.bytes > LIVE_BATCH_BYTES {
+            read_limited = true;
+            break;
+        }
+        bytes.extend_from_slice(&record_bytes);
+        read_lines += 1;
+        if bytes.len() as u64 >= LIVE_BATCH_BYTES {
+            read_limited = line_offset + (bytes.len() as u64) < size;
+            break;
+        }
+    }
+    if bytes.is_empty() && oversized == 0 {
+        return Ok(LiveChangeSet::default());
+    }
+    if read_bytes == bytes.len() as u64 && line_offset + read_bytes < size {
+        // If we stopped at the line cap, there could be more complete records.
+        // A partial EOF tail falls through without forcing a retry loop.
+        read_limited |= read_lines >= LIVE_BATCH_LINES;
     }
     let mut metrics = ingestion_metrics::Batch::begin(size, line_offset);
     if let (Some(batch), Some(start)) = (metrics.as_mut(), read_started) {
         batch.read = start.elapsed();
-        batch.bytes_read = bytes.len() as u64 + oversized;
+        batch.bytes_read = read_bytes;
     }
     let character = character_from_log(path).unwrap_or_else(|| "Unknown".into());
     let wait_started = metrics.as_ref().map(|_| Instant::now());
@@ -3212,7 +3321,7 @@ fn process_log_batch(
         }
         line_offset += line_bytes.len() as u64;
     }
-    if read_limit < size.saturating_sub(*offset) {
+    if read_limited {
         changes.backlog = true;
     }
     transaction.execute(
@@ -3433,7 +3542,7 @@ fn apply_event(
                  WHERE id=(
                     SELECT id FROM damage_encounters
                     WHERE source_file=? AND character_name=? COLLATE NOCASE
-                      AND mob_name=? COLLATE NOCASE AND outcome='active'
+                      AND mob_name=? COLLATE NOCASE AND outcome='active' AND last_source_offset<=?2
                     ORDER BY last_source_offset DESC LIMIT 1
                  )",
                 params![
@@ -3703,7 +3812,7 @@ fn apply_event(
             c.execute(
                 "UPDATE damage_encounters
                  SET outcome='playerDeath',ended_at=?,last_source_offset=MAX(last_source_offset,?)
-                 WHERE source_file=? AND character_name=? COLLATE NOCASE AND outcome='active'",
+                 WHERE source_file=? AND character_name=? COLLATE NOCASE AND outcome='active' AND last_source_offset<=?2",
                 params![
                     happened_at.to_string(),
                     source_offset,
@@ -5938,7 +6047,7 @@ mod tests {
         database.migrate().unwrap();
         let log = directory.path().join("eqlog_Derpscleric_P1999Green.txt");
         let mut contents = String::new();
-        for index in 1..=35 {
+        for index in 1..=1005 {
             contents.push_str(&format!(
                 "[Tue Sep 01 12:31:20 2026] context line {index}\r\n"
             ));
@@ -5972,8 +6081,29 @@ mod tests {
         assert_eq!(report.1, "Overking Bathezid");
         assert!(report.2 > 0);
         assert_eq!(context.len(), 30);
-        assert!(context.first().unwrap().ends_with("context line 6"));
-        assert!(context.last().unwrap().ends_with("context line 35"));
+        assert!(context.first().unwrap().ends_with("context line 976"));
+        assert!(context.last().unwrap().ends_with("context line 1005"));
+    }
+
+    #[test]
+    fn history_then_live_replay_does_not_close_the_newer_encounter() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::open(directory.path().join("loot.db")).unwrap();
+        database.migrate().unwrap();
+        let log = directory.path().join("eqlog_Tester_P1999Green.txt");
+        fs::write(&log, b"[Sat Sep 05 10:00:00 2026] You crush a frost giant for 50 points of damage.\n[Sat Sep 05 10:00:01 2026] You have slain a frost giant!\n[Sat Sep 05 10:01:00 2026] You crush a frost giant for 30 points of damage.\n").unwrap();
+        scan_damage_file(&database, &log).unwrap();
+        let mut offsets = HashMap::from([(log.clone(), 0)]);
+        process_log(&database, &log, &mut offsets, &mut HashMap::new()).unwrap();
+        let db = database.connect().unwrap();
+        let summary: (i64, i64, i64) = db
+            .query_row(
+                "SELECT COUNT(*),SUM(total_damage),SUM(outcome='active') FROM damage_encounters",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(summary, (2, 80, 1));
     }
 
     #[test]
