@@ -3,7 +3,7 @@ use crate::{
         combat_metrics::{insert_or_get_damage_encounter, record_combat_attempt_start},
         data,
         dot_tracking::DotTracker,
-        eq_time, quakes, services,
+        eq_time, ingestion_metrics, quakes, services,
         system_tasks::TaskRegistry,
     },
     domain::log_events::{parse_log_event, ChatChannel, GroupChangeKind, LogEvent},
@@ -437,8 +437,12 @@ fn watch(
     // durable cursor through the latest complete line. Keeping every filesystem event adds
     // no information and can grow memory without bound when raid spam outpaces SQLite.
     let (event_tx, event_rx) = coalescing_watch_channel();
+    let metrics_enabled = ingestion_metrics::enabled();
     let mut watcher: RecommendedWatcher = match notify::recommended_watcher(move |event| {
-        let _ = event_tx.try_send(event);
+        let result = event_tx.try_send(event);
+        if metrics_enabled {
+            ingestion_metrics::notification(matches!(result, Err(mpsc::TrySendError::Full(_))));
+        }
     }) {
         Ok(watcher) => watcher,
         Err(error) => {
@@ -2881,14 +2885,27 @@ fn process_log_internal(
         return Ok(LiveChangeSet::default());
     }
     let mut line_offset = *offset;
+    let mut metrics = ingestion_metrics::Batch::begin(size, line_offset);
+    let read_started = metrics.as_ref().map(|_| Instant::now());
     file.seek(SeekFrom::Start(line_offset))
         .map_err(|error| error.to_string())?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)
         .map_err(|error| error.to_string())?;
+    if let (Some(batch), Some(start)) = (metrics.as_mut(), read_started) {
+        batch.read = start.elapsed();
+        batch.bytes_read = bytes.len() as u64;
+    }
     let character = character_from_log(path).unwrap_or_else(|| "Unknown".into());
+    let wait_started = metrics.as_ref().map(|_| Instant::now());
     let _writer_guard = database.writer_guard();
+    let hold_started = metrics.as_ref().map(|_| Instant::now());
+    if let (Some(batch), Some(start)) = (metrics.as_mut(), wait_started) {
+        batch.writer_wait = start.elapsed();
+        batch.connections += 1;
+    }
     let mut connection = database.connect().map_err(|error| error.to_string())?;
+    let transaction_started = metrics.as_ref().map(|_| Instant::now());
     let transaction = connection
         .transaction()
         .map_err(|error| error.to_string())?;
@@ -2914,7 +2931,20 @@ fn process_log_internal(
         complete_lines += 1;
         let text = String::from_utf8_lossy(line_bytes);
         let line = text.trim_end_matches(['\r', '\n']);
+        let parse_started = metrics.as_ref().map(|_| Instant::now());
         let event = parse_log_event(line, &character);
+        if let (Some(batch), Some(start)) = (metrics.as_mut(), parse_started) {
+            batch.parse += start.elapsed();
+            batch.lines += 1;
+            if event.is_some() {
+                batch.recognized += 1;
+            } else if crate::domain::log_events::parse_envelope(line).is_some() {
+                batch.ignored += 1;
+            } else {
+                batch.malformed += 1;
+            }
+        }
+        let apply_started = metrics.as_ref().map(|_| Instant::now());
         let purged = offset_in_ranges(&purged_ranges, line_offset as i64);
         if let Some(event) = event
             .as_ref()
@@ -2942,8 +2972,12 @@ fn process_log_internal(
             changes.any = true;
             changes.loot = true;
         }
+        if let (Some(batch), Some(start)) = (metrics.as_mut(), apply_started) {
+            batch.apply += start.elapsed();
+        }
         if !purged {
             if let Some(tracker) = dot_tracker.as_deref_mut() {
+                let dot_started = metrics.as_ref().map(|_| Instant::now());
                 let dot_changed = tracker.process_line(
                     &transaction,
                     &source_file,
@@ -2952,6 +2986,9 @@ fn process_log_internal(
                     &character,
                     event.as_ref(),
                 )? > 0;
+                if let (Some(batch), Some(start)) = (metrics.as_mut(), dot_started) {
+                    batch.dot += start.elapsed();
+                }
                 if dot_changed {
                     changes.any = true;
                     changes.damage = true;
@@ -2977,8 +3014,21 @@ fn process_log_internal(
             params![source_file, line_offset.to_string()],
         )
         .map_err(|error| error.to_string())?;
+    let commit_started = metrics.as_ref().map(|_| Instant::now());
     transaction.commit().map_err(|error| error.to_string())?;
     *offset = line_offset;
+    if let (Some(batch), Some(transaction_start), Some(commit_start), Some(hold_start)) = (
+        metrics.as_mut(),
+        transaction_started,
+        commit_started,
+        hold_started,
+    ) {
+        batch.transaction = transaction_start.elapsed();
+        batch.commit = commit_start.elapsed();
+        batch.writer_hold = hold_start.elapsed();
+        batch.row_changes = connection.total_changes();
+        batch.committed(line_offset);
+    }
     let elapsed = batch_started.elapsed();
     if elapsed >= Duration::from_secs(1) {
         tracing::warn!(
@@ -3957,6 +4007,10 @@ fn log_with(c: &rusqlite::Connection, level: &str, area: &str, message: &str) {
         params![level, area, message],
     );
 }
+
+#[cfg(test)]
+#[path = "ingestion_benchmark.rs"]
+mod ingestion_benchmark;
 
 #[cfg(test)]
 mod tests {

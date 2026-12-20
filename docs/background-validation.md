@@ -15,6 +15,7 @@ The command returns immediately with a process ID plus temporary stdout, stderr,
 - `Standalone`: the Tauri standalone executable build only.
 - `All`: the full validation suite followed by the standalone build.
 - `Smoke`: verifies the background worker limits without compiling or testing.
+- `IngestionBenchmark`: opt-in release-profile disposable fixture replay through the production live parser, spell tracker and transaction, including persisted-result checks. Emits an `INGESTION_BENCHMARK_JSON` line.
 
 A focused frontend test can be passed with `-TestPath`, for example:
 
@@ -41,3 +42,13 @@ For the opt-in network audit that downloads the live P99 spell category and veri
 ```powershell
 .\scripts\start-background-validation.cmd -Mode SpellCatalogLive
 ```
+
+To run the initial ingestion benchmark:
+
+```powershell
+.\scripts\start-background-validation.cmd -Mode IngestionBenchmark -TargetDir target-background-xp-context
+```
+
+Optional inherited environment variables: `ELT_BENCH_ROUNDS` (default 300 encounters), `ELT_BENCH_BATCH_ROUNDS` (default 10 encounters per append), and `ELT_BENCH_RATE` (default 0, maximum-speed append/drain; positive values limit the offered lines/sec). The test uses a synthetic fixture and a temporary database. For the desktop process, set `ELT_INGESTION_METRICS=1` before launching to enable structured aggregate diagnostics; it is disabled by default and does not write per-line records. Reported p95 timing values are upper histogram bounds, not exact percentiles.
+
+`ELT_BENCH_OVERLAP=1` selects a known failing spell/proc overlap scenario with the same oracle. It is currently expected to fail, not a normal throughput benchmark. See [initial audit](performance/ingestion-audit.md) for detail and results.

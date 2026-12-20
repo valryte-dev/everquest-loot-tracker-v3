@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet("Frontend", "Full", "Standalone", "All", "Smoke", "SpellCatalogLive")]
+    [ValidateSet("Frontend", "Full", "Standalone", "All", "Smoke", "SpellCatalogLive", "IngestionBenchmark")]
     [string]$Mode = "Full",
     [ValidateRange(1, 4)]
     [int]$Jobs = 2,
@@ -41,6 +41,15 @@ $startedAt = (Get-Date).ToUniversalTime()
 try {
     if ($Mode -eq "Smoke") {
         Write-Output "Background validation worker ready: priority=$($current.PriorityClass), jobs=$Jobs"
+    }
+    if ($Mode -eq "IngestionBenchmark") {
+        $env:ELT_INGESTION_METRICS = "1"
+        Push-Location -LiteralPath (Join-Path $repoRoot "src-tauri")
+        try {
+            Invoke-ValidationStep "Production ingestion benchmark" { & cargo test --release --lib application::runtime::ingestion_benchmark::mixed_live_ingestion_baseline --jobs $Jobs -- --ignored --exact --nocapture }
+        } finally {
+            Pop-Location
+        }
     }
     if ($Mode -eq "SpellCatalogLive") {
         Push-Location -LiteralPath (Join-Path $repoRoot "src-tauri")

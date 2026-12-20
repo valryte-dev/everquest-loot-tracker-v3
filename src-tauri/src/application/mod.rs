@@ -10,6 +10,7 @@ mod dot_training;
 mod eq_time;
 mod experience_tracking;
 mod friends_sync;
+mod ingestion_metrics;
 mod map_tracking;
 mod model_pack;
 mod portrait_studio;
