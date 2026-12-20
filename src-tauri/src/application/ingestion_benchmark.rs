@@ -172,6 +172,46 @@ fn failed_live_transaction_retries_pending_proc_and_ticks_exactly_once() {
         .any(|event| event["attack"] == "One Hundred Blows"
             && event["source"] == "proc"
             && event["damage"] == 120));
+    let meter = serde_json::to_value(
+        crate::application::damage_meter::load(
+            &database,
+            id,
+            vec!["Tester".into(), "Friend".into()],
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        meter["timeline"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["damage"].as_u64().unwrap())
+            .sum::<u64>(),
+        375
+    );
+    assert!(meter["directSpells"].as_array().unwrap().is_empty());
+    writer_append_direct_spell(&log);
+    process_log_internal(&database, &log, &mut offsets, &mut mobs, Some(&mut tracker)).unwrap();
+    let newest = scalar(&db, "SELECT MAX(id) FROM damage_encounters");
+    let explicit = serde_json::to_value(
+        crate::application::damage_meter::load(&database, newest, vec!["Tester".into()]).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(explicit["directSpells"][0]["count"], 1);
+    assert_eq!(explicit["directSpells"][0]["damage"], 50);
+}
+
+#[cfg(test)]
+fn writer_append_direct_spell(log: &std::path::Path) {
+    OpenOptions::new()
+        .append(true)
+        .open(log)
+        .unwrap()
+        .write_all(
+            b"[Sat Sep 05 10:01:00 2026] a frost giant has taken 50 damage from your Smite.\n",
+        )
+        .unwrap();
 }
 
 #[test]

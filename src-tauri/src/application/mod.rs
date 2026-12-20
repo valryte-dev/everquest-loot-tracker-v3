@@ -2,6 +2,7 @@ mod ch_replay_library;
 mod ch_training;
 mod combat_metrics;
 mod damage_analytics;
+mod damage_meter;
 mod data;
 mod database_management;
 mod diagnostics;
@@ -584,6 +585,17 @@ pub fn damage_encounter_telemetry(
     id: i64,
 ) -> Result<Value, String> {
     data::damage_encounter_telemetry(&state.database, id)
+}
+#[tauri::command]
+pub async fn damage_meter_snapshot(
+    state: tauri::State<'_, AppState>,
+    id: i64,
+    names: Vec<String>,
+) -> Result<damage_meter::DamageMeterSnapshot, String> {
+    let database = state.database.clone();
+    tauri::async_runtime::spawn_blocking(move || damage_meter::load(&database, id, names))
+        .await
+        .map_err(|error| error.to_string())?
 }
 #[tauri::command]
 pub async fn damage_proc_evidence(

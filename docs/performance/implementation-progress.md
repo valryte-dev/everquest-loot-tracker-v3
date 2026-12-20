@@ -13,7 +13,7 @@ Rollback: `pre-high-throughput-ingestion-2026-12-20` / `52d9ae6`. The checkpoint
 | 4 — watcher | Independent pending log/export work, monotonic reconciliation, retry deadlines, and bounded wake coalescing implemented; group switch corrected. Pending real notifier/rotation and multi-file recovery stress tests. |
 | 3 / 7 — bounded processing | Live cap of 128 KiB / 500 lines / 75 ms target, immediate backlog drainage and partial-record handling; historical caps of 256 KiB / 1,000 lines / 75 ms target, writer released and yielded between chunks. Pending mixed-writer fairness measurements and shared coordination for remaining service writes. |
 | 5 / 8 — DB and parser | Profile measured hot paths; preserve event parity and maintenance coordination. |
-| 10 — rendering | Bring forward after measurements; identify chart/render/snapshot costs during raids. |
+| 10 — rendering | Live meter uses scoped per-second buckets for six chart fighters and explicit direct-spell totals for all fighters, retaining full detail on demand. Single-flight trailing refresh, bounded activity map and sliding rolling charts. Pending actual WebView CPU and UI-latency comparison. |
 | 9 / 11 / 12 / 13 | Deferred until evidence/earlier parity gates: coordinator if justified, edge cases, diagnostics UI, stress/endurance and delivery. |
 
 ## Acceptance policy
@@ -55,3 +55,10 @@ All validation uses the background launcher. Stress databases are disposable, ne
 - The common record reader limits a single record to 1 MiB; complete longer records are skipped with diagnostics or a death-report context marker, and incomplete records never advance a cursor. The live reader stops at complete-record boundaries and avoids reading an entire 128 KiB buffer repeatedly for each 500-line chunk.
 - Duplicate damage checks precede encounter selection in live and historical paths, including cross-direction observed melee duplicates. Replay kills/deaths cannot close a newer encounter whose source offset is later. Duplicate spell landings are detected before refreshing DoT applications. This mitigates known overlap cases, not all possible source-rotation/restart ambiguities.
 - 279 Rust tests, formatting, strict Clippy and frontend validation passed. Added tests for oversized/partial records, historical-to-live replay of an older kill with a newer active fight, and death context crossing a historical transaction boundary. Benchmark comparison after this checkpoint is pending.
+
+### Live meter data and rendering checkpoint
+
+- Confirmed full meter refresh previously read the complete encounter, both raw outgoing and incoming records, weapon joins and enriched detail even though the meter only used outgoing events. The replacement reads a typed, encounter-scoped timeline aggregated by timestamp and selected fighter (maximum six) plus per-player direct spell totals. The full recorded fight report remains unchanged and on demand.
+- The direct-spell totals exclude both synthetic and reclassified proc events. The production replay oracle verifies that meter buckets sum to the same 375 outgoing damage and separate a subsequent explicit 50-point direct cast from proc/DoT damage.
+- Shared trailing-throttle scheduler for visible encounter data guarantees one in-flight request per mounted fight and a follow-up when changes arrive during a slow request. Detached damage status scheduling no longer restarts its timer on every message. Cumulative chart aggregation no longer sorts raw events unnecessarily, and rolling DPS uses a sliding sum with exactly the existing window and divisors.
+- Full Rust, frontend, TypeScript, formatting and strict Clippy validation passed. Added coalescing and rolling-horizon parity tests. No actual WebView CPU reduction is claimed until measured in a live raid.

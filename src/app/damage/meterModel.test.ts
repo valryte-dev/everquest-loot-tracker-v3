@@ -63,6 +63,14 @@ describe("damage meter model",()=>{
   expect(points[0].second).toBe(380);
   expect(points.at(-1)?.second).toBe(500);
   expect(points).toHaveLength(121);
+ });
+ it("preserves the trailing window across the horizon boundary and unsorted buckets",()=>{
+  const start="2026-09-05 10:00:00";
+  const buckets=[{happenedAt:"2026-09-05 10:02:30",attacker:"One",damage:90},{happenedAt:"2026-09-05 10:02:01",attacker:"One",damage:60},{happenedAt:"2026-09-05 10:02:01",attacker:"One",damage:30}];
+  const points=buildRollingDpsTrend(buckets,start,["One"],270,30,120);
+  expect(points[0]).toEqual({second:150,dps:{One:6}});
+  expect(points[1]).toEqual({second:151,dps:{One:3}});
+  expect(points[30]).toEqual({second:180,dps:{One:0}});
  }); it("ignores players outside the selected trend",()=>{
   const points=buildMeterTrend([event(1,1,"Pet",999)],"2026-09-05 10:00:00",["One"]);
   expect(points).toEqual([{second:0,totals:{One:0}}]);

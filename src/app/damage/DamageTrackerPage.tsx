@@ -1,4 +1,5 @@
 import {useEffect,useMemo,useRef,useState} from "react";
+import {useLiveEncounterQuery} from "./useLiveEncounterQuery";
 import {totalIncomingDps} from "./DamageIncomingBars";
 import {listen} from "@tauri-apps/api/event";
 import type {AppSnapshot,ClericHealCall,DamageEncounter,DamageEncounterDetail,DamageEvent,DamageParticipant,DamageSpellMetric,GuildSlowCall} from "../../shared/contracts";
@@ -260,12 +261,7 @@ function ActiveDotsPanel({row,now}:{row:DamageEncounter;now:number}){
 }
 
 function LiveTelemetry({row,duration}:{row:DamageEncounter;duration:number}){
- const[events,setEvents]=useState<DamageEvent[]>([]);
- useEffect(()=>{
-  let cancelled=false;
-  const timer=window.setTimeout(()=>getDamageEncounterTelemetry(row.id).then(value=>{if(!cancelled)setEvents(value)}).catch(()=>{}),250);
-  return()=>{cancelled=true;window.clearTimeout(timer)};
- },[row.id,row.hitCount,row.lastDamageAt]);
+ const events=useLiveEncounterQuery(row.id,`${row.hitCount}:${row.lastDamageAt}`,true,row.players.length>=40?1000:250,getDamageEncounterTelemetry)||[];
  const series=useMemo(()=>buildLiveDpsSeries(events,row.character,row.startedAt,duration),[events,row.character,row.startedAt,duration]);
  const bursts=useMemo(()=>buildDamageBurstSeries(events,row.character,row.startedAt,duration),[events,row.character,row.startedAt,duration]);
  const groupPeak=Math.max(0,...series.map(point=>point.group)),myPeak=Math.max(0,...series.map(point=>point.me)),burstPeak=Math.max(1,...bursts.map(point=>point.group)),latestBurst=bursts.at(-1)||{group:0,me:0},scale=Math.max(1,groupPeak,myPeak);

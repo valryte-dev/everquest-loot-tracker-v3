@@ -1,5 +1,5 @@
 import {useMemo,type CSSProperties} from "react";
-import type {DamageEvent} from "../../shared/contracts";
+import type {MeterDamageBucket} from "../../shared/contracts";
 import {buildMeterTrend,buildRollingDpsTrend} from "./meterModel";
 import {damageBarColors} from "./DamageFighterBars";
 
@@ -27,7 +27,7 @@ function TrendChart({title,sub,unit,points,names}:{title:string;sub:string;unit:
  </article>;
 }
 
-export function DamageTrendCharts({events,startedAt,names,durationSeconds}:{events:DamageEvent[];startedAt:string;names:string[];durationSeconds:number}){
+export function DamageTrendCharts({events,startedAt,names,durationSeconds}:{events:MeterDamageBucket[];startedAt:string;names:string[];durationSeconds:number}){
  const cumulative=useMemo(()=>buildMeterTrend(events,startedAt,names,90).map(point=>({second:point.second,values:point.totals})),[events,startedAt,names.join("|")]);
  const rolling=useMemo(()=>buildRollingDpsTrend(events,startedAt,names,durationSeconds).map(point=>({second:point.second,values:point.dps})),[events,startedAt,names.join("|"),durationSeconds]);
  if(!events.length||!names.length)return null;
