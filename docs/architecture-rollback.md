@@ -24,6 +24,24 @@ The architecture work was delivered as additive, independently tagged checkpoint
 | `pre-spam-ingestion-2026-11-01` | Baseline before metadata-gated backlog reconciliation, slower safety sweeps, detached-meter refresh coalescing, and pausing observed-player proc inference |
 | `pre-high-throughput-ingestion-2026-12-20` | Baseline including unreleased features, before high-throughput ingestion telemetry and benchmarking (52d9ae6). |
 
+## High-throughput ingestion branch checkpoints (2026-12-20)
+
+All of these changes preserve schema 58; no data migrations or retention changes are required. Reverting application code does not revert or delete user records. A confirmed proc can now link its `proc_occurrences.damage_event_id` to an existing original damage event instead of a synthetic `proc://` row. The old build can still read the damage amount and proc summary, but the old detailed source label does not recognize that linked original event as a proc.
+
+| Commit | Purpose |
+| --- | --- |
+| `af65b7e` | Opt-in telemetry and baseline replay harness |
+| `ae3dc74` | Rollback-safe live attribution and proc damage reconciliation |
+| `e14e1cf` | Bounded live commits and independent watcher pending work |
+| `c8414ca` | Bounded historical transactions and duplicate replay protection |
+| `8f9875d` | Compact live meter snapshots and coalesced chart requests |
+| `b831502` | Shared parsed envelopes, prepared statements, coordinated service writes |
+| `a4424bd` | Session-local diagnostics UI and measured stress results; standalone Windows build verified |
+
+See [performance progress](performance/implementation-progress.md) for validation and [source identity design](performance/source-identity-design.md) for the remaining generation/rotation compatibility gate.
+
+Schema 59 adds only a partial index on `proc_occurrences(dot_application_id)` for the per-DoT-tick proc membership query. It does not rewrite or remove any record. Older builds can read the same database and safely ignore the new index; keep it in place on code rollback.
+
 ## Combat schema compatibility
 
 Schema 31 adds the derived `combat_pet_evidence` table used to classify multi-word and otherwise-unowned pets as separate outgoing fighters. It contains no user-authored data and is rebuilt by a Damage Tracker rescan. Builds before schema 31 ignore this additive table.
