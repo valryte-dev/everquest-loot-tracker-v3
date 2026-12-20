@@ -96,6 +96,76 @@ fn scalar(connection: &Connection, sql: &str) -> i64 {
     connection.query_row(sql, [], |row| row.get(0)).unwrap()
 }
 
+fn fixture_tracker(directory: &std::path::Path) -> DotTracker {
+    let spell_path = directory.join("spells.db");
+    let catalog = SpellCatalog::open(&spell_path).unwrap();
+    Connection::open(&spell_path).unwrap().execute_batch(
+        "INSERT INTO spell_info(spell_name,wiki_url,cast_on_other,damage_kind,damage_per_tick,tick_count,casting_time,fetched_at)
+           VALUES('Dawncall','fixture','Someone staggers as the light of dawn washes over it.','dot',125,6,'3 seconds','fixture');
+         INSERT INTO spell_info(spell_name,wiki_url,cast_on_other,damage_kind,direct_damage,fetched_at)
+           VALUES('One Hundred Blows','fixture','Someone begins to spin from one hundred blows.','direct',120,'fixture');"
+    ).unwrap();
+    DotTracker::new(catalog)
+}
+
+#[test]
+fn failed_live_transaction_retries_pending_proc_and_ticks_exactly_once() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = Database::open(directory.path().join("loot.db")).unwrap();
+    database.migrate().unwrap();
+    let db = database.connect().unwrap();
+    let mut tracker = fixture_tracker(directory.path());
+    let log = directory.path().join("eqlog_Tester_P1999Green.txt");
+    let content = fixture(0, 1, true);
+    let split = content.find("You crush a frost giant for 40").unwrap();
+    let split = content[..split].rfind('\n').unwrap() + 1;
+    fs::write(&log, &content.as_bytes()[..split]).unwrap();
+    let mut offsets = HashMap::from([(log.clone(), 0)]);
+    let mut mobs = HashMap::from([(log.clone(), "Previous mob".to_owned())]);
+    process_log_internal(&database, &log, &mut offsets, &mut mobs, Some(&mut tracker)).unwrap();
+    assert_eq!(offsets[&log], split as u64);
+    let before = scalar(&db, "SELECT SUM(damage) FROM damage_events");
+    fs::write(&log, content.as_bytes()).unwrap();
+    // Fail at the last cursor write, after all event and tracker mutations.
+    db.execute_batch("CREATE TRIGGER fail_live_cursor BEFORE UPDATE ON live_log_cursors BEGIN SELECT RAISE(ABORT,'injected failure'); END;").unwrap();
+    assert!(
+        process_log_internal(&database, &log, &mut offsets, &mut mobs, Some(&mut tracker)).is_err()
+    );
+    assert_eq!(offsets[&log], split as u64);
+    assert_eq!(
+        scalar(&db, "SELECT byte_offset FROM live_log_cursors"),
+        split as i64
+    );
+    assert_eq!(mobs[&log], "Previous mob");
+    assert_eq!(scalar(&db, "SELECT SUM(damage) FROM damage_events"), before);
+    assert_eq!(scalar(&db, "SELECT COUNT(*) FROM proc_occurrences"), 0);
+    db.execute_batch("DROP TRIGGER fail_live_cursor;").unwrap();
+    process_log_internal(&database, &log, &mut offsets, &mut mobs, Some(&mut tracker)).unwrap();
+    assert_eq!(offsets[&log], content.len() as u64);
+    assert_eq!(scalar(&db, "SELECT SUM(damage) FROM damage_events"), 375);
+    assert_eq!(
+        scalar(&db, "SELECT SUM(total_damage) FROM damage_encounters"),
+        375
+    );
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT SUM(total_damage) FROM damage_participant_summaries"
+        ),
+        375
+    );
+    assert_eq!(scalar(&db, "SELECT SUM(total_damage) FROM damage_attack_type_summaries WHERE attack_kind='One Hundred Blows'"), 120);
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT COUNT(*) FROM proc_occurrences WHERE damage_event_id IS NOT NULL"
+        ),
+        1
+    );
+    assert_eq!(scalar(&db, "SELECT COUNT(*) FROM damage_events"), 6);
+    assert_eq!(scalar(&db, "SELECT COUNT(*) FROM loot_drops"), 1);
+}
+
 #[test]
 #[ignore = "opt-in performance benchmark; disposable database"]
 fn mixed_live_ingestion_baseline() {
@@ -126,15 +196,7 @@ fn mixed_live_ingestion_baseline() {
     let directory = tempfile::tempdir().unwrap();
     let database = Database::open(directory.path().join("loot.db")).unwrap();
     database.migrate().unwrap();
-    let spell_path = directory.path().join("spells.db");
-    let catalog = SpellCatalog::open(&spell_path).unwrap();
-    Connection::open(&spell_path).unwrap().execute_batch(
-        "INSERT INTO spell_info(spell_name,wiki_url,cast_on_other,damage_kind,damage_per_tick,tick_count,casting_time,fetched_at)
-           VALUES('Dawncall','fixture','Someone staggers as the light of dawn washes over it.','dot',125,6,'3 seconds','fixture');
-         INSERT INTO spell_info(spell_name,wiki_url,cast_on_other,damage_kind,direct_damage,fetched_at)
-           VALUES('One Hundred Blows','fixture','Someone begins to spin from one hundred blows.','direct',120,'fixture');"
-    ).unwrap();
-    let mut tracker = DotTracker::new(catalog);
+    let mut tracker = fixture_tracker(directory.path());
     let log = directory.path().join("eqlog_Tester_P1999Green.txt");
     fs::write(&log, []).unwrap();
     let mut writer = OpenOptions::new().append(true).open(&log).unwrap();

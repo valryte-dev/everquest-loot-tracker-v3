@@ -84,7 +84,7 @@ Your <Item> begins to glow.
 
 A named `has taken ... from your <Spell>` line is canonical active-character damage and retains its spell name. A generic non-melee line immediately before a unique catalog landing is retained in tracker memory as active-character proc evidence; after the next same-target combat action confirms the proc, its logged amount becomes the proc damage. Separately, a generic non-melee line after a confirmed direct-cast or item-click landing during the previous six seconds is persisted under that spell name. Other unattributed generic lines are discarded.
 
-**Audit flag:** the six-second direct-cast/item-click association window can select the wrong spell if the active character lands multiple effects on the same target close together. The three-line proc rule requires consecutive parsed log entries and the same normalized target.
+**Audit flag:** the six-second direct-cast/item-click association window can select the wrong spell if the active character lands multiple effects on the same target close together. A confirmed proc now supersedes a previously credited generic hit at the exact preceding byte offset, provided the same encounter, caster, amount and timestamp match. The original damage event is reclassified and linked to the proc rather than counted twice. The three-line proc rule requires consecutive parsed log entries and the same normalized target.
 
 ### Explicit incoming damage
 

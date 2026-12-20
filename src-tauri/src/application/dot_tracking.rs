@@ -38,6 +38,7 @@ struct RecentCast {
 #[derive(Clone)]
 struct RecentNonMelee {
     source: String,
+    source_offset: i64,
     happened_at: NaiveDateTime,
     target_name: String,
     amount: u64,
@@ -70,7 +71,41 @@ pub struct DotTracker {
     last_flush_at: Option<NaiveDateTime>,
 }
 
+// Only mutable attribution state participates in a log transaction. The
+// compiled reference catalog is a cache and need not be copied or rolled back.
+pub(super) struct DotCheckpoint {
+    recent_glow: Option<RecentGlow>,
+    recent_cast: Option<RecentCast>,
+    recent_non_melee: Option<RecentNonMelee>,
+    pending_proc: Option<PendingProc>,
+    last_flush_at: Option<NaiveDateTime>,
+}
+
 impl DotTracker {
+    pub(super) fn checkpoint(&self) -> DotCheckpoint {
+        DotCheckpoint {
+            recent_glow: self.recent_glow.clone(),
+            recent_cast: self.recent_cast.clone(),
+            recent_non_melee: self.recent_non_melee.clone(),
+            pending_proc: self.pending_proc.clone(),
+            last_flush_at: self.last_flush_at,
+        }
+    }
+
+    pub(super) fn restore(&mut self, checkpoint: DotCheckpoint) {
+        self.recent_glow = checkpoint.recent_glow;
+        self.recent_cast = checkpoint.recent_cast;
+        self.recent_non_melee = checkpoint.recent_non_melee;
+        self.pending_proc = checkpoint.pending_proc;
+        self.last_flush_at = checkpoint.last_flush_at;
+    }
+
+    pub(super) fn clear_attribution(&mut self) {
+        self.recent_glow = None;
+        self.recent_cast = None;
+        self.recent_non_melee = None;
+        self.pending_proc = None;
+    }
     pub fn new(catalog: SpellCatalog) -> Self {
         Self {
             catalog,
@@ -425,6 +460,7 @@ impl DotTracker {
             if damage_type.as_str() == "spell" && attack.eq_ignore_ascii_case("non-melee") {
                 self.recent_non_melee = Some(RecentNonMelee {
                     source: source.to_owned(),
+                    source_offset,
                     happened_at,
                     target_name: mob_name.clone(),
                     amount: *amount,
@@ -992,23 +1028,55 @@ fn record_proc_occurrence(
         )
         .map_err(|error| error.to_string())?;
     if direct_damage > 0 {
-        changed += record_inferred_proc_damage(
-            connection,
-            encounter_id,
-            occurrence_id,
-            direct_damage_at,
-            caster,
-            &pending.spell_name,
-            direct_damage,
-        )?;
-        let damage_event_id = connection
-            .query_row(
-                "SELECT id FROM damage_events WHERE source_file=? AND source_offset=1",
-                [format!("proc://{occurrence_id}")],
-                |row| row.get::<_, i64>(0),
-            )
-            .optional()
-            .map_err(|error| error.to_string())?;
+        // The ordinary parser may have already credited the immediately
+        // preceding non-melee line to a recent cast. The confirmed proc is
+        // stronger evidence; reuse that exact damage event instead of adding it.
+        let existing = if let Some(damage) = &pending.preceding_non_melee {
+            connection.query_row(
+                "SELECT id,attack_kind FROM damage_events WHERE source_file=? AND source_offset=?
+                 AND encounter_id=? AND attacker_name=? COLLATE NOCASE AND damage_type='spell'
+                 AND damage=? AND happened_at=?",
+                params![damage.source,damage.source_offset,encounter_id,caster,direct_damage as i64,direct_damage_at.to_string()],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+            ).optional().map_err(|error| error.to_string())?
+        } else {
+            None
+        };
+        let damage_event_id = if let Some((id, old_attack)) = existing {
+            if !old_attack.eq_ignore_ascii_case(&pending.spell_name) {
+                connection
+                    .execute(
+                        "UPDATE damage_events SET attack_kind=? WHERE id=?",
+                        params![pending.spell_name, id],
+                    )
+                    .map_err(|error| error.to_string())?;
+                // The existing update trigger maintains totals/counts, but not
+                // the old attack's maximum when its largest hit is reassigned.
+                connection.execute(
+                    "UPDATE damage_attack_type_summaries SET max_hit=(SELECT COALESCE(MAX(damage),0) FROM damage_events WHERE encounter_id=?1 AND attack_kind=?2 COLLATE NOCASE AND damage_type='spell') WHERE encounter_id=?1 AND attack_kind=?2 COLLATE NOCASE AND damage_type='spell'",
+                    params![encounter_id,old_attack],
+                ).map_err(|error|error.to_string())?;
+            }
+            Some(id)
+        } else {
+            changed += record_inferred_proc_damage(
+                connection,
+                encounter_id,
+                occurrence_id,
+                direct_damage_at,
+                caster,
+                &pending.spell_name,
+                direct_damage,
+            )?;
+            connection
+                .query_row(
+                    "SELECT id FROM damage_events WHERE source_file=? AND source_offset=1",
+                    [format!("proc://{occurrence_id}")],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()
+                .map_err(|error| error.to_string())?
+        };
         connection
             .execute(
                 "UPDATE proc_occurrences SET damage_event_id=? WHERE id=?",

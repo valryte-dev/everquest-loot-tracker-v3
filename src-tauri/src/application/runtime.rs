@@ -235,6 +235,8 @@ fn damage_summary_backfill_worker(
                 )
                 .map_err(|error| error.to_string())?;
             transaction.commit().map_err(|error| error.to_string())?;
+            drop(connection);
+            drop(_writer_guard);
             cursor = next;
             tasks.progress(
                 "damage-summary-backfill",
@@ -528,12 +530,13 @@ fn watch(
         if !(force_poll || event_received || safety_due) {
             let tick_changed = {
                 let _writer_guard = database.writer_guard();
-                database
-                    .connect()
-                    .ok()
-                    .and_then(|connection| dot_tracker.flush_live(&connection).ok())
-                    .unwrap_or(0)
-                    > 0
+                match flush_live_ticks(&database, &mut dot_tracker) {
+                    Ok(changed) => changed > 0,
+                    Err(error) => {
+                        tracing::warn!(%error, "live DoT tick transaction failed; will retry");
+                        false
+                    }
+                }
             };
             if tick_changed {
                 revision.fetch_add(1, Ordering::Relaxed);
@@ -796,7 +799,7 @@ fn poll_internal(
     preferred_log: Option<&Path>,
     configured_directory: Option<&Path>,
     scan_exports: bool,
-    dot_tracker: Option<&mut DotTracker>,
+    mut dot_tracker: Option<&mut DotTracker>,
 ) -> Result<PollChanges, String> {
     let mut changes = PollChanges::default();
     let directory = if let Some(directory) = configured_directory {
@@ -840,7 +843,6 @@ fn poll_internal(
         logs.pop()
     };
     if let Some(newest) = newest {
-        let mut character_changed = false;
         if active_log.as_ref() != Some(&newest) {
             let _writer_guard = database.writer_guard();
             let character = character_from_log(&newest).unwrap_or_else(|| "Unknown".into());
@@ -852,7 +854,7 @@ fn poll_internal(
                     |r| r.get(0),
                 )
                 .ok();
-            character_changed = previous
+            let character_changed = previous
                 .as_deref()
                 .is_some_and(|value| !value.eq_ignore_ascii_case(&character));
             if character_changed {
@@ -883,6 +885,9 @@ fn poll_internal(
                 offsets.insert(newest.clone(), offset);
             }
             *active_log = Some(newest.clone());
+            if let Some(tracker) = dot_tracker.as_deref_mut() {
+                tracker.clear_attribution();
+            }
             changes.changed = true;
             changes.live.shell = true;
             changes.live.any = true;
@@ -898,13 +903,6 @@ fn poll_internal(
         };
         changes.changed |= log_changes.changed;
         changes.live.merge(log_changes.live);
-        if character_changed {
-            database
-                .connect()
-                .map_err(|error| error.to_string())?
-                .execute("DELETE FROM current_group", [])
-                .map_err(|error| error.to_string())?;
-        }
     }
     let output = services::output_directory(&directory);
     if watched_export_directory.as_ref() != Some(&output) {
@@ -2867,7 +2865,65 @@ fn process_log_with_dots(
     })
 }
 
+fn flush_live_ticks(database: &Database, tracker: &mut DotTracker) -> Result<usize, String> {
+    let checkpoint = tracker.checkpoint();
+    let result = (|| {
+        let mut connection = database.connect().map_err(|error| error.to_string())?;
+        let transaction = connection
+            .transaction()
+            .map_err(|error| error.to_string())?;
+        let changed = tracker.flush_live(&transaction)?;
+        transaction.commit().map_err(|error| error.to_string())?;
+        Ok(changed)
+    })();
+    if result.is_err() {
+        tracker.restore(checkpoint);
+    }
+    result
+}
+
 fn process_log_internal(
+    database: &Database,
+    path: &Path,
+    offsets: &mut HashMap<PathBuf, u64>,
+    last_mob: &mut HashMap<PathBuf, String>,
+    mut dot_tracker: Option<&mut DotTracker>,
+) -> Result<LiveChangeSet, String> {
+    let offset_before = offsets.get(path).copied();
+    let mob_before = last_mob.get(path).cloned();
+    let dot_before = dot_tracker.as_ref().map(|tracker| tracker.checkpoint());
+    let result = process_log_batch(
+        database,
+        path,
+        offsets,
+        last_mob,
+        dot_tracker.as_deref_mut(),
+    );
+    if result.is_err() {
+        match offset_before {
+            Some(offset) => {
+                offsets.insert(path.to_owned(), offset);
+            }
+            None => {
+                offsets.remove(path);
+            }
+        }
+        match mob_before {
+            Some(mob) => {
+                last_mob.insert(path.to_owned(), mob);
+            }
+            None => {
+                last_mob.remove(path);
+            }
+        }
+        if let (Some(tracker), Some(checkpoint)) = (dot_tracker, dot_before) {
+            tracker.restore(checkpoint);
+        }
+    }
+    result
+}
+
+fn process_log_batch(
     database: &Database,
     path: &Path,
     offsets: &mut HashMap<PathBuf, u64>,
@@ -5142,7 +5198,7 @@ mod tests {
         assert_eq!(character, "Youngman");
     }
     #[test]
-    fn character_switch_finishes_with_an_empty_group_even_when_replaying_backlog() {
+    fn character_switch_preserves_new_group_evidence_from_backlog() {
         let directory = tempfile::tempdir().unwrap();
         let database = Database::open(directory.path().join("loot.db")).unwrap();
         database.migrate().unwrap();
@@ -5214,7 +5270,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(group_count, 0);
+        assert_eq!(group_count, 2);
         assert_eq!(active_character, "Valmezz");
         assert_eq!(target_preferences, 0);
     }
