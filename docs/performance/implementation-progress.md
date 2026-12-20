@@ -10,8 +10,8 @@ Rollback: `pre-high-throughput-ingestion-2026-12-20` / `52d9ae6`. The checkpoint
 | 1 — instrumentation | Initial opt-in log-batch instrumentation: read, parse, apply, DoT, writer wait/hold, transaction and commit timing; fixed-size histograms, notification/queue-full counters, committed SQLite row changes and periodic summaries. Pending: writer-wide, snapshot, frontend, backlog age and failure-detail metrics. |
 | 2 — benchmark | Initial disposable release replay passed at 6,300 lines unpaced, 21,000 lines offered at 2,000/s, and a 21,000-line burst. Pending: larger database scales, more rates and fixtures, asynchronous producer with real scheduler/UI, endurance and historical overlap. |
 | 6 — transaction safety | Live offset, last-mob and attribution checkpoint/restore implemented; idle tick flush transactional; cursor-write failure injection and overlapping damage oracle pass. Pending restart, earlier failure points, disk/busy and historical overlap tests. |
-| 4 — watcher | Fixed post-switch group clearing and reset transient spell clues on source switch. Pending independent pending flags, monotonic reconciliation and retry tests. |
-| 3 / 7 — bounded processing | Summary maintenance releases its writer guard before progress and pause. Pending live and historical transaction caps, backlog draining and writer fairness. |
+| 4 — watcher | Independent pending log/export work, monotonic reconciliation, retry deadlines, and bounded wake coalescing implemented; group switch corrected. Pending real notifier/rotation and multi-file recovery stress tests. |
+| 3 / 7 — bounded processing | Live cap of 128 KiB / 500 lines / 75 ms target, immediate backlog drainage and partial-record handling; summary maintenance releases its writer guard before progress/pause. Pending historical transaction caps and mixed-writer fairness. |
 | 5 / 8 — DB and parser | Profile measured hot paths; preserve event parity and maintenance coordination. |
 | 10 — rendering | Bring forward after measurements; identify chart/render/snapshot costs during raids. |
 | 9 / 11 / 12 / 13 | Deferred until evidence/earlier parity gates: coordinator if justified, edge cases, diagnostics UI, stress/endurance and delivery. |
@@ -27,7 +27,7 @@ All validation uses the background launcher. Stress databases are disposable, ne
 - Full measurement output: [baseline-2026-12-20.json](baseline-2026-12-20.json). Data-flow and risk audit: [ingestion-audit.md](ingestion-audit.md).
 - Measured 33.3 ms batch p95 on the short 2,000 lines/sec offered test, with no remaining bytes.
 - One approximately 1.4 MB burst held the writer gate for 1.26 s, confirming the bounded-transaction work.
-- Overlapping local direct cast + weapon proc fails the known-damage oracle (495 vs 375 per fight). Reproducible on demand using `ELT_BENCH_OVERLAP=1`. Do not weaken the oracle; prioritize reconciliation of explicit non-melee and proc damage before changing ingestion boundaries.
+- Initial overlapping local direct cast + weapon proc failed the oracle (495 vs 375 per fight). Resolved in the correctness slice; the unchanged oracle now passes with `ELT_BENCH_OVERLAP=1`.
 
 ### Validation
 
@@ -41,3 +41,10 @@ All validation uses the background launcher. Stress databases are disposable, ne
 - Failed live cursor writes restore the original offset, last mob, pending proc, cast/glow clues and tick watermark. A regular test splits the overlapping fixture at the pending proc, injects a SQLite trigger failure just before updating the cursor, retries and verifies 375 damage, six events, one proc, loot and summary parity.
 - New-character group evidence collected during the first poll survives the switch. The earlier group's membership is cleared before reading the new log.
 - Validation: 275 Rust tests, 225 frontend tests, formatting, strict Clippy and production TypeScript build passed. Standalone and full release benchmark to follow later in the performance branch.
+
+### Bounded live ingestion checkpoint
+
+- At 21,000 lines in one append, the overlapping fixture completed in 1.773 seconds (11,844 service lines/sec) across 42 commits of up to 500 lines each. All 42 transaction durations were in the 25–50 ms histogram bucket, compared with a single 1.26-second writer hold previously. End-to-end burst drain is intentionally slower than one unbounded commit; responsiveness between commits is the benefit. This run is not a mixed-writer or real watcher test.
+- The unchanged oracle passed: 375,000 damage, 6,000 damage rows, 1,000 procs and DoTs, 1,000 encounters, no duplicate offsets and zero remaining bytes. The same fixture had previously overcounted damage by 120 per fight.
+- Independent pending log/export state survives a full wake channel; 30-second reconciliation no longer moves forward on ordinary polls. Unread complete batches request another poll without waiting for a notification. Partial tail records do not advance the cursor or spin. Overlong complete records beyond the read cap are discarded with a diagnostic rather than allocated without bound; real EQ message-size limits and rotation remain final validation items.
+- 277 Rust tests, 225 frontend tests, formatting, strict Clippy and production TypeScript build passed after the proc-source read-model correction. Replay and detailed combat views now recognize direct proc damage by its persisted event link as well as legacy synthetic identities.

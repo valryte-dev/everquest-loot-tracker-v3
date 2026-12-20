@@ -22,7 +22,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
-        mpsc, Arc,
+        mpsc, Arc, Mutex,
     },
     thread,
     time::{Duration, Instant, SystemTime},
@@ -35,9 +35,49 @@ const DAMAGE_SUMMARY_BACKFILL_PAUSE: Duration = Duration::from_millis(100);
 const LIVE_INGESTION_QUIET_SECONDS: i64 = 10;
 const LIVE_INGESTION_DEFER_PAUSE: Duration = Duration::from_secs(1);
 const WATCH_EVENT_QUEUE_CAPACITY: usize = 1;
+const LIVE_BATCH_BYTES: u64 = 128 * 1024;
+const LIVE_BATCH_LINES: u64 = 500;
+const LIVE_BATCH_TIME: Duration = Duration::from_millis(75);
 
 fn coalescing_watch_channel<T>() -> (mpsc::SyncSender<T>, mpsc::Receiver<T>) {
     mpsc::sync_channel(WATCH_EVENT_QUEUE_CAPACITY)
+}
+
+#[derive(Default)]
+struct PendingWatchWork {
+    log: Option<PathBuf>,
+    exports: bool,
+    reconcile: bool,
+    error: Option<String>,
+}
+
+impl PendingWatchWork {
+    fn observe(&mut self, event: notify::Result<notify::Event>) {
+        match event {
+            Ok(event) => {
+                for path in event.paths {
+                    if is_active_log(&path) {
+                        self.log = Some(path);
+                    } else if path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| {
+                            let lower = name.to_ascii_lowercase();
+                            lower.ends_with("-inventory.txt") || lower.ends_with("-spellbook.txt")
+                        })
+                    {
+                        self.exports = true;
+                    } else if event.kind.is_create() || event.kind.is_remove() {
+                        self.reconcile = true;
+                    }
+                }
+            }
+            Err(error) => {
+                self.reconcile = true;
+                self.error = Some(error.to_string());
+            }
+        }
+    }
 }
 
 fn live_ingestion_is_recent(
@@ -439,9 +479,17 @@ fn watch(
     // durable cursor through the latest complete line. Keeping every filesystem event adds
     // no information and can grow memory without bound when raid spam outpaces SQLite.
     let (event_tx, event_rx) = coalescing_watch_channel();
+    let pending = Arc::new(Mutex::new(PendingWatchWork::default()));
+    let callback_pending = Arc::clone(&pending);
     let metrics_enabled = ingestion_metrics::enabled();
     let mut watcher: RecommendedWatcher = match notify::recommended_watcher(move |event| {
-        let result = event_tx.try_send(event);
+        // Store work before sending the wake. A full channel is harmless, even
+        // when the new notification belongs to a different file or feature.
+        callback_pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .observe(event);
+        let result = event_tx.try_send(());
         if metrics_enabled {
             ingestion_metrics::notification(matches!(result, Err(mpsc::TrySendError::Full(_))));
         }
@@ -460,18 +508,20 @@ fn watch(
     let mut configured_root: Option<PathBuf> = None;
     let mut watched_logs: Option<PathBuf> = None;
     let mut watched_exports: Option<PathBuf> = None;
-    let mut last_safety_poll = SystemTime::UNIX_EPOCH;
-    let mut last_config_check = SystemTime::UNIX_EPOCH;
+    let mut last_safety_poll: Option<Instant> = None;
+    let mut last_config_check: Option<Instant> = None;
+    let mut retry_at: Option<Instant> = None;
+    let mut backlog = false;
+    let mut folder_task_active = false;
     let mut dot_tracker = DotTracker::new(spell_catalog);
     loop {
         // Filesystem notifications can arrive hundreds of times per second during a raid.
         // The configured directory almost never changes, so do not reopen SQLite for every
         // notification just to reread the same app setting.
-        let config_due = last_config_check
-            .elapsed()
-            .map_or(true, |elapsed| elapsed >= Duration::from_secs(2));
+        let config_due =
+            last_config_check.is_none_or(|last| last.elapsed() >= Duration::from_secs(2));
         let configured = if config_due {
-            last_config_check = SystemTime::now();
+            last_config_check = Some(Instant::now());
             configured_log_directory(&database)
         } else {
             configured_root.clone()
@@ -503,31 +553,27 @@ fn watch(
             }
             force_poll = true;
         }
-        let mut changed_log: Option<PathBuf> = None;
-        let mut export_changed = false;
-        let event_received = if force_poll {
+        let safety_due =
+            last_safety_poll.is_none_or(|last| last.elapsed() >= Duration::from_secs(30));
+        let retry_due = retry_at.is_some_and(|deadline| Instant::now() >= deadline);
+        let event_received = if force_poll || safety_due || retry_due || backlog {
             false
         } else {
-            match event_rx.recv_timeout(Duration::from_secs(2)) {
-                Ok(Ok(event)) => {
-                    changed_log = event.paths.iter().find(|path| is_active_log(path)).cloned();
-                    export_changed = watched_exports.as_ref().is_some_and(|directory| {
-                        event.paths.iter().any(|path| path.starts_with(directory))
-                    });
-                    true
-                }
-                Ok(Err(error)) => {
-                    log(&database, "error", "watcher", &error.to_string());
-                    false
-                }
+            let wait = retry_at.map_or(Duration::from_secs(2), |deadline| {
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_secs(2))
+            });
+            match event_rx.recv_timeout(wait) {
+                Ok(()) => true,
                 Err(mpsc::RecvTimeoutError::Timeout) => false,
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
             }
         };
-        let safety_due = last_safety_poll
-            .elapsed()
-            .map_or(true, |elapsed| elapsed >= Duration::from_secs(30));
-        if !(force_poll || event_received || safety_due) {
+        let safety_due =
+            last_safety_poll.is_none_or(|last| last.elapsed() >= Duration::from_secs(30));
+        let retry_due = retry_at.is_some_and(|deadline| Instant::now() >= deadline);
+        if !(force_poll || event_received || safety_due || retry_due || backlog) {
             let tick_changed = {
                 let _writer_guard = database.writer_guard();
                 match flush_live_ticks(&database, &mut dot_tracker) {
@@ -549,20 +595,39 @@ fn watch(
             // snapshots update once per second, so 150 ms retains responsive meters while
             // sharply reducing WAL commits during raid-scale log spam.
             thread::sleep(Duration::from_millis(150));
-            while let Ok(event) = event_rx.try_recv() {
-                if let Ok(event) = event {
-                    if let Some(path) = event.paths.iter().find(|path| is_active_log(path)) {
-                        changed_log = Some(path.clone());
-                    }
-                    if watched_exports.as_ref().is_some_and(|directory| {
-                        event.paths.iter().any(|path| path.starts_with(directory))
-                    }) {
-                        export_changed = true;
-                    }
+        }
+        // At most one redundant wake is drained; a continuous producer cannot
+        // keep the consumer stuck in a receive loop. Pending work is separate.
+        let _ = event_rx.try_recv();
+        let mut work =
+            std::mem::take(&mut *pending.lock().unwrap_or_else(|error| error.into_inner()));
+        if let Some(error) = work.error {
+            log(&database, "error", "watcher", &error);
+        }
+        let reconcile = force_poll || safety_due || retry_due || work.reconcile;
+        // Finish the already selected source before switching its group context.
+        // Preserve a newer log notification while draining the old file.
+        let draining_previous =
+            backlog && !force_poll && active_log.as_ref().is_some_and(|path| path.is_file());
+        if draining_previous {
+            if let Some(path) = work
+                .log
+                .take()
+                .filter(|path| Some(path) != active_log.as_ref())
+            {
+                let mut pending = pending.lock().unwrap_or_else(|error| error.into_inner());
+                if pending.log.is_none() {
+                    pending.log = Some(path);
                 }
             }
+            work.log = active_log.clone();
+        } else if safety_due && !force_poll {
+            // A periodic reconciliation must actually rediscover the active log,
+            // even if ordinary append notifications have never stopped arriving.
+            work.log = None;
         }
         if force_poll {
+            folder_task_active = true;
             tasks.start(
                 "folder-reconcile",
                 "Reconciling configured folders",
@@ -578,19 +643,49 @@ fn watch(
             &mut last_mob,
             &mut export_signatures,
             &mut export_directory,
-            changed_log.as_deref(),
+            work.log.as_deref(),
             configured_root.as_deref(),
-            force_poll || safety_due || export_changed,
+            reconcile || work.exports,
+            reconcile,
             &mut dot_tracker,
         );
         let (poll_changed, live_changes) = match &poll_result {
-            Ok(changes) => (changes.changed, changes.live),
+            Ok(changes) => {
+                retry_at = None;
+                backlog = changes.live.backlog;
+                // A deferred switch may have no wake left after backlog draining.
+                if !backlog
+                    && pending
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .log
+                        .is_some()
+                {
+                    retry_at = Some(Instant::now());
+                }
+                (changes.changed, changes.live)
+            }
             Err(error) => {
                 log(&database, "error", "watcher", error);
+                retry_at = Some(Instant::now() + Duration::from_millis(500));
+                backlog = false;
                 (false, LiveChangeSet::default())
             }
         };
-        if force_poll {
+        if folder_task_active && backlog {
+            if let Some(path) = &active_log {
+                let total = fs::metadata(path).ok().map(|metadata| metadata.len());
+                let processed = offsets.get(path).copied();
+                tasks.progress(
+                    "folder-reconcile",
+                    "Reading queued log bytes",
+                    processed,
+                    total,
+                );
+                let _ = app_handle.emit("system-task-changed", "folder-reconcile");
+            }
+        } else if folder_task_active {
+            folder_task_active = false;
             let task_result = poll_result
                 .map(|changes| json!({"changed":changes.changed}))
                 .map_err(|error| error.to_string());
@@ -601,10 +696,14 @@ fn watch(
             );
             let _ = app_handle.emit("system-task-changed", "folder-reconcile");
         }
-        if let Some(sender) = startup_complete.take() {
-            let _ = sender.send(());
+        if !backlog {
+            if let Some(sender) = startup_complete.take() {
+                let _ = sender.send(());
+            }
         }
-        last_safety_poll = SystemTime::now();
+        if reconcile && !draining_previous {
+            last_safety_poll = Some(Instant::now());
+        }
         if poll_changed {
             revision.fetch_add(1, Ordering::Relaxed);
             let _ = app_handle.emit("data-changed", "watcher");
@@ -631,6 +730,7 @@ fn configured_log_directory(database: &Database) -> Option<PathBuf> {
 #[derive(Debug, Default, Clone, Copy)]
 struct LiveChangeSet {
     any: bool,
+    backlog: bool,
     activity: bool,
     damage: bool,
     experience: bool,
@@ -701,6 +801,7 @@ impl LiveChangeSet {
 
     fn merge(&mut self, other: Self) {
         self.any |= other.any;
+        self.backlog |= other.backlog;
         self.activity |= other.activity;
         self.damage |= other.damage;
         self.experience |= other.experience;
@@ -756,6 +857,7 @@ fn poll(
         preferred_log,
         None,
         true,
+        false,
         None,
     )
     .map(|changes| changes.changed)
@@ -772,6 +874,7 @@ fn poll_with_dots(
     preferred_log: Option<&Path>,
     configured_directory: Option<&Path>,
     scan_exports: bool,
+    discover: bool,
     dot_tracker: &mut DotTracker,
 ) -> Result<PollChanges, String> {
     poll_internal(
@@ -784,6 +887,7 @@ fn poll_with_dots(
         preferred_log,
         configured_directory,
         scan_exports,
+        discover,
         Some(dot_tracker),
     )
 }
@@ -799,6 +903,7 @@ fn poll_internal(
     preferred_log: Option<&Path>,
     configured_directory: Option<&Path>,
     scan_exports: bool,
+    discover: bool,
     mut dot_tracker: Option<&mut DotTracker>,
 ) -> Result<PollChanges, String> {
     let mut changes = PollChanges::default();
@@ -823,8 +928,16 @@ fn poll_internal(
     }
 
     let preferred = preferred_log
-        .or(active_log.as_deref())
-        .filter(|path| path.parent() == Some(directory.as_path()) && is_active_log(path))
+        .or({
+            if discover {
+                None
+            } else {
+                active_log.as_deref()
+            }
+        })
+        .filter(|path| {
+            path.parent() == Some(directory.as_path()) && is_active_log(path) && path.is_file()
+        })
         .map(Path::to_path_buf);
     let newest = if preferred.is_some() {
         preferred
@@ -2941,16 +3054,42 @@ fn process_log_batch(
         return Ok(LiveChangeSet::default());
     }
     let mut line_offset = *offset;
-    let mut metrics = ingestion_metrics::Batch::begin(size, line_offset);
-    let read_started = metrics.as_ref().map(|_| Instant::now());
+    let read_started = ingestion_metrics::enabled().then(Instant::now);
     file.seek(SeekFrom::Start(line_offset))
         .map_err(|error| error.to_string())?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
+    let read_limit = (size - line_offset).min(LIVE_BATCH_BYTES);
+    let mut bytes = Vec::with_capacity(read_limit as usize);
+    (&mut file)
+        .take(read_limit)
+        .read_to_end(&mut bytes)
         .map_err(|error| error.to_string())?;
+    let mut oversized = 0_u64;
+    if !bytes.contains(&b'\n') {
+        // A malformed overlong record must not force allocation proportional to
+        // the log size. Find its terminator without storing the rest of the line.
+        // An incomplete record is never skipped, even if larger than the cap.
+        let mut reader =
+            BufReader::new(file.take(size.saturating_sub(line_offset + bytes.len() as u64)));
+        let mut scanned = bytes.len() as u64;
+        loop {
+            let chunk = reader.fill_buf().map_err(|error| error.to_string())?;
+            if chunk.is_empty() {
+                return Ok(LiveChangeSet::default());
+            }
+            if let Some(end) = chunk.iter().position(|byte| *byte == b'\n') {
+                oversized = scanned + end as u64 + 1;
+                break;
+            }
+            let len = chunk.len();
+            scanned += len as u64;
+            reader.consume(len);
+        }
+        bytes.clear();
+    }
+    let mut metrics = ingestion_metrics::Batch::begin(size, line_offset);
     if let (Some(batch), Some(start)) = (metrics.as_mut(), read_started) {
         batch.read = start.elapsed();
-        batch.bytes_read = bytes.len() as u64;
+        batch.bytes_read = bytes.len() as u64 + oversized;
     }
     let character = character_from_log(path).unwrap_or_else(|| "Unknown".into());
     let wait_started = metrics.as_ref().map(|_| Instant::now());
@@ -2980,8 +3119,28 @@ fn process_log_batch(
         .map_err(|error| error.to_string())?;
     let mut changes = LiveChangeSet::default();
     let mut complete_lines = 0_u64;
+    if oversized > 0 {
+        tracing::warn!(source_file = %source_file, line_offset, bytes = oversized, "skipped oversized complete log record");
+        if let Some(tracker) = dot_tracker.as_deref_mut() {
+            tracker.clear_attribution();
+        }
+        line_offset += oversized;
+        complete_lines += 1;
+        if let Some(batch) = metrics.as_mut() {
+            batch.lines += 1;
+            batch.malformed += 1;
+        }
+        changes.backlog = line_offset < size;
+    }
+    let apply_deadline = Instant::now() + LIVE_BATCH_TIME;
     for line_bytes in bytes.split_inclusive(|byte| *byte == b'\n') {
         if !line_bytes.ends_with(b"\n") {
+            break;
+        }
+        if complete_lines >= LIVE_BATCH_LINES
+            || (complete_lines > 0 && Instant::now() >= apply_deadline)
+        {
+            changes.backlog = true;
             break;
         }
         complete_lines += 1;
@@ -3052,6 +3211,9 @@ fn process_log_batch(
             }
         }
         line_offset += line_bytes.len() as u64;
+    }
+    if read_limit < size.saturating_sub(*offset) {
+        changes.backlog = true;
     }
     transaction.execute(
         "INSERT INTO live_log_cursors(source_file,byte_offset,file_size,updated_at)
@@ -4090,6 +4252,72 @@ mod tests {
         assert!(sender.try_send("redundant append").is_err());
         assert_eq!(receiver.recv().unwrap(), "first append");
         assert!(sender.try_send("next append").is_ok());
+    }
+
+    #[test]
+    fn pending_watcher_work_preserves_export_and_new_log_when_wake_is_full() {
+        use notify::{Event, EventKind};
+        let (sender, receiver) = coalescing_watch_channel();
+        let mut pending = super::PendingWatchWork::default();
+        pending.observe(Ok(
+            Event::new(EventKind::Any).add_path("eqlog_First_P1999Green.txt".into())
+        ));
+        assert!(sender.try_send(()).is_ok());
+        pending.observe(Ok(
+            Event::new(EventKind::Any).add_path("First-Inventory.txt".into())
+        ));
+        assert!(sender.try_send(()).is_err());
+        pending.observe(Ok(
+            Event::new(EventKind::Any).add_path("eqlog_Second_P1999Green.txt".into())
+        ));
+        assert!(sender.try_send(()).is_err());
+        receiver.recv().unwrap();
+        assert!(pending.exports);
+        assert_eq!(
+            pending.log.unwrap(),
+            std::path::PathBuf::from("eqlog_Second_P1999Green.txt")
+        );
+    }
+
+    #[test]
+    fn bounded_live_batches_drain_without_losing_partial_record() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::open(directory.path().join("loot.db")).unwrap();
+        database.migrate().unwrap();
+        let log = directory.path().join("eqlog_Tester_P1999Green.txt");
+        let line = "[Sat Sep 05 10:00:00 2026] You crush a frost giant for 1 points of damage.\r\n";
+        let complete = line.repeat((super::LIVE_BATCH_LINES + 117) as usize);
+        let partial = line.trim_end_matches('\n');
+        fs::write(&log, format!("{complete}{partial}")).unwrap();
+        let mut offsets = HashMap::from([(log.clone(), 0)]);
+        let mut mobs = HashMap::new();
+        let first =
+            super::process_log_internal(&database, &log, &mut offsets, &mut mobs, None).unwrap();
+        assert!(first.backlog);
+        assert!(offsets[&log] <= super::LIVE_BATCH_LINES * line.len() as u64);
+        while super::process_log_internal(&database, &log, &mut offsets, &mut mobs, None)
+            .unwrap()
+            .backlog
+        {}
+        assert_eq!(offsets[&log], complete.len() as u64);
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&log)
+            .unwrap()
+            .write_all(b"\n")
+            .unwrap();
+        assert!(
+            !super::process_log_internal(&database, &log, &mut offsets, &mut mobs, None)
+                .unwrap()
+                .backlog
+        );
+        assert_eq!(offsets[&log], fs::metadata(&log).unwrap().len());
+        let count: u64 = database
+            .connect()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM damage_events", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, super::LIVE_BATCH_LINES + 118);
     }
 
     #[test]

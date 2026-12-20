@@ -164,6 +164,14 @@ fn failed_live_transaction_retries_pending_proc_and_ticks_exactly_once() {
     );
     assert_eq!(scalar(&db, "SELECT COUNT(*) FROM damage_events"), 6);
     assert_eq!(scalar(&db, "SELECT COUNT(*) FROM loot_drops"), 1);
+    let id = scalar(&db, "SELECT id FROM damage_encounters");
+    let details = crate::application::data::damage_encounter_details(&database, id).unwrap();
+    let events = details["events"].as_array().unwrap();
+    assert!(events
+        .iter()
+        .any(|event| event["attack"] == "One Hundred Blows"
+            && event["source"] == "proc"
+            && event["damage"] == 120));
 }
 
 #[test]
@@ -219,15 +227,22 @@ fn mixed_live_ingestion_baseline() {
         writer.write_all(content.as_bytes()).unwrap();
         writer.flush().unwrap();
         let available = Instant::now();
-        let changes = process_log_internal(
-            &database,
-            &log,
-            &mut offsets,
-            &mut last_mob,
-            Some(&mut tracker),
-        )
-        .unwrap();
-        assert!(changes.any);
+        let mut changed = false;
+        loop {
+            let changes = process_log_internal(
+                &database,
+                &log,
+                &mut offsets,
+                &mut last_mob,
+                Some(&mut tracker),
+            )
+            .unwrap();
+            changed |= changes.any;
+            if !changes.backlog {
+                break;
+            }
+        }
+        assert!(changed);
         let elapsed = available.elapsed();
         service += elapsed;
         waits.push(elapsed);

@@ -817,13 +817,13 @@ pub fn damage_encounter_details(database: &Database, id: i64) -> Result<Value, S
                         COALESCE(e.attacker_name,encounter.character_name,'Unknown'),
                         CASE
                             WHEN e.source_file LIKE 'dot://%' THEN 'dot'
-                            WHEN e.source_file LIKE 'proc://%' THEN 'proc'
+                            WHEN e.source_file LIKE 'proc://%' OR e.id IN (SELECT damage_event_id FROM proc_occurrences WHERE encounter_id=?1 AND damage_event_id IS NOT NULL) THEN 'proc'
                             ELSE 'explicit'
                         END
                  FROM damage_events e
                  LEFT JOIN character_weapon_loadouts w ON w.id=e.weapon_loadout_id
                  LEFT JOIN damage_encounters encounter ON encounter.id=e.encounter_id
-                 WHERE e.encounter_id=? ORDER BY e.happened_at,e.id",
+                 WHERE e.encounter_id=?1 ORDER BY e.happened_at,e.id",
             )
             .map_err(err)?;
         let rows = statement
@@ -886,13 +886,13 @@ pub fn damage_encounter_telemetry(database: &Database, id: i64) -> Result<Value,
                     COALESCE(e.attacker_name,encounter.character_name,'Unknown'),
                     CASE
                         WHEN e.source_file LIKE 'dot://%' THEN 'dot'
-                        WHEN e.source_file LIKE 'proc://%' THEN 'proc'
+                        WHEN e.source_file LIKE 'proc://%' OR e.id IN (SELECT damage_event_id FROM proc_occurrences WHERE encounter_id=?1 AND damage_event_id IS NOT NULL) THEN 'proc'
                         ELSE 'explicit'
                     END
              FROM damage_events e
              LEFT JOIN character_weapon_loadouts w ON w.id=e.weapon_loadout_id
              LEFT JOIN damage_encounters encounter ON encounter.id=e.encounter_id
-             WHERE e.encounter_id=?
+             WHERE e.encounter_id=?1
                AND e.happened_at>=datetime(encounter.last_damage_at,'-35 seconds')
              ORDER BY e.happened_at,e.id",
         )

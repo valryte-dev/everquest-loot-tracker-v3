@@ -357,13 +357,13 @@ fn load_procs(connection: &rusqlite::Connection) -> Result<Vec<DotTrainingProc>,
     Ok(rows)
 }
 fn load_events(connection: &rusqlite::Connection) -> Result<Vec<DotTrainingEvent>, String> {
-    let mut statement = connection.prepare("SELECT id,encounter_id,happened_at,COALESCE(attacker_name,'Unknown'),damage_type,attack_kind,damage,source_file,source_offset FROM damage_events ORDER BY happened_at,id").map_err(|error| error.to_string())?;
+    let mut statement = connection.prepare("SELECT id,encounter_id,happened_at,COALESCE(attacker_name,'Unknown'),damage_type,attack_kind,damage,source_file,source_offset,id IN (SELECT damage_event_id FROM proc_occurrences WHERE damage_event_id IS NOT NULL) FROM damage_events ORDER BY happened_at,id").map_err(|error| error.to_string())?;
     let rows = statement
         .query_map([], |row| {
             let source: String = row.get(7)?;
             let source_kind = if source.starts_with("dot://") {
                 "dot"
-            } else if source.starts_with("proc://") {
+            } else if source.starts_with("proc://") || row.get::<_, bool>(9)? {
                 "proc"
             } else {
                 "explicit"
