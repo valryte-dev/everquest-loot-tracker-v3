@@ -8,13 +8,14 @@ Rollback: `pre-high-throughput-ingestion-2026-12-20` / `52d9ae6`. The checkpoint
 |---|---|
 | 0 — baseline and safety | Checkpoint and static/data-flow audit recorded; real raid sample captured. |
 | 1 — instrumentation | Initial opt-in log-batch instrumentation: read, parse, apply, DoT, writer wait/hold, transaction and commit timing; fixed-size histograms, notification/queue-full counters, committed SQLite row changes and periodic summaries. Pending: writer-wide, snapshot, frontend, backlog age and failure-detail metrics. |
-| 2 — benchmark | Initial disposable release replay passed at 6,300 lines unpaced, 21,000 lines offered at 2,000/s, and a 21,000-line burst. Pending: larger database scales, more rates and fixtures, asynchronous producer with real scheduler/UI, endurance and historical overlap. |
+| 2 — benchmark | Initial baseline plus independent 5,000 lines/sec producer for 42 seconds (210,000 lines), no oracle mismatches; 2,000 lines/sec long mixed-writer run pending. Real watcher/UI integration and 24-hour endurance remain unverified. |
 | 6 — transaction safety | Live offset, last-mob and attribution checkpoint/restore implemented; idle tick flush transactional; cursor-write failure injection and overlapping damage oracle pass. Pending restart, earlier failure points, disk/busy and historical overlap tests. |
 | 4 — watcher | Independent pending log/export work, monotonic reconciliation, retry deadlines, and bounded wake coalescing implemented; group switch corrected. Pending real notifier/rotation and multi-file recovery stress tests. |
 | 3 / 7 — bounded processing | Live cap of 128 KiB / 500 lines / 75 ms target, immediate backlog drainage and partial-record handling; historical caps of 256 KiB / 1,000 lines / 75 ms target, writer released and yielded between chunks. Pending mixed-writer fairness measurements and shared coordination for remaining service writes. |
 | 5 / 8 — DB and parser | Cached prepared statements for repeated combat lookups/inserts/updates; reuse one parsed envelope in ordinary and spell parsing. Runtime services use the same Database handle and acquire the writer gate around persistence only. Pending connection lifetime/caching, query-plan profiling and further measured hot paths. |
 | 10 — rendering | Live meter uses scoped per-second buckets for six chart fighters and explicit direct-spell totals for all fighters, retaining full detail on demand. Single-flight trailing refresh, bounded activity map and sliding rolling charts. Pending actual WebView CPU and UI-latency comparison. |
-| 9 / 11 / 12 / 13 | Deferred until evidence/earlier parity gates: coordinator if justified, edge cases, diagnostics UI, stress/endurance and delivery. |
+| 12 — diagnostics UI | Session-local System page telemetry controls, rate/latency history, actual file backlog bytes, database/WAL size and Discord summary. Backlog age, incoming rate distinct from committed rate, parser CPU and precise loss accounting remain unavailable. |
+| 9 / 11 / 13 | [Source generation design](source-identity-design.md) identifies a legacy uniqueness / rollback compatibility gate. Unified coordinator remains deferred until identity/parity work proves a need. Longer stress/endurance and release delivery pending. |
 
 ## Acceptance policy
 
@@ -68,4 +69,14 @@ All validation uses the background launcher. Stress databases are disposable, ne
 - Combat parser and DoT inference now share a single timestamp/body envelope; ordinary parser callers remain compatible. Repeated active encounter, observed-melee classification, identity lookup, insert and summary update statements are cached on their existing connection. Cross-direction observed melee duplicate checks are not repeated inside the selected write.
 - Planner upload, update check, market refresh and local dashboard reuse the coordinated Database handle. Network calls run outside the writer guard; local writes participate in coordination. Manual update/market requests run on blocking workers, and Planner result settings/import records commit atomically. Market dataset replacement remains a potentially long transaction and needs measured staging work before model changes.
 - Live momentum and burst charts now consume encounter-scoped per-second aggregates instead of raw hit payloads, with a sliding DPS calculation. Proc-only changes and target corrections refresh the active page even when ordinary damage totals are unchanged.
-- Independent producer mode and maximum writer/transaction duration metrics added to the release harness. Full tests (279 Rust, 228 frontend), formatting, strict Clippy and production TypeScript passed. Independent-producer stress measurement running; no sustained claim yet.
+- Independent producer mode and maximum writer/transaction duration metrics added to the release harness. Full tests (279 Rust, 228 frontend), formatting, strict Clippy and production TypeScript passed.
+
+### Independent producer stress result
+
+Full machine-readable output: [stress-2026-12-20.json](stress-2026-12-20.json).
+
+The release-profile production transaction sustained 5,000 offered lines/sec for 42 seconds, processing 210,000 lines across 800 commits, with a final disposable database of 94.2 MB. Append-completion marker latency p95/p99 was 92.7/99.9 ms; longest writer hold 86.7 ms, longest transaction 82.2 ms. The oracle matched all 10,000 encounters (3,750,000 damage, 60,000 damage events, 10,000 procs and DoTs, loot, XP, CH and timer records), zero duplicate offsets and zero final backlog. This is an independent producer, not an actual filesystem watcher/UI or concurrent-reader test. Larger mixed-writer runs and true UI measurements remain outstanding.
+
+The System diagnostics panel exposes measured committed throughput and transaction service rate separately, and samples the active log file size against the committed cursor. Session-only telemetry is disabled by default, can be enabled without restart, and emits no per-line records. The recent rate chart is capped at 30 aggregated samples.
+
+Diagnostics checkpoint validation: 280 Rust tests (three opt-in tests ignored), 228 frontend tests, strict Clippy, formatting, production TypeScript build, and standalone Windows Tauri build passed on December 20 at 12:11 Mountain time. The standalone artifact is `target-background-xp-context/release/everquest-loot-tracker.exe`. It has not been launched against the user's database or published.

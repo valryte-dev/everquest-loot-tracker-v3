@@ -492,7 +492,6 @@ fn watch(
     let (event_tx, event_rx) = coalescing_watch_channel();
     let pending = Arc::new(Mutex::new(PendingWatchWork::default()));
     let callback_pending = Arc::clone(&pending);
-    let metrics_enabled = ingestion_metrics::enabled();
     let mut watcher: RecommendedWatcher = match notify::recommended_watcher(move |event| {
         // Store work before sending the wake. A full channel is harmless, even
         // when the new notification belongs to a different file or feature.
@@ -501,7 +500,7 @@ fn watch(
             .unwrap_or_else(|error| error.into_inner())
             .observe(event);
         let result = event_tx.try_send(());
-        if metrics_enabled {
+        if ingestion_metrics::enabled() {
             ingestion_metrics::notification(matches!(result, Err(mpsc::TrySendError::Full(_))));
         }
     }) {

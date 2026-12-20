@@ -165,6 +165,22 @@ pub fn diagnostics_report(
 }
 
 #[tauri::command]
+pub async fn ingestion_diagnostics(
+    state: tauri::State<'_, AppState>,
+) -> Result<ingestion_metrics::DiagnosticsSnapshot, String> {
+    let database = state.database.clone();
+    let path = state.database_path.clone();
+    tauri::async_runtime::spawn_blocking(move || ingestion_metrics::diagnostics(&database, &path))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub fn ingestion_diagnostics_set_enabled(enabled: bool) {
+    ingestion_metrics::set_enabled(enabled);
+}
+
+#[tauri::command]
 pub fn record_client_diagnostic(kind: String, message: String, stack: Option<String>) {
     diagnostics::record_client(&kind, &message, stack.as_deref());
 }

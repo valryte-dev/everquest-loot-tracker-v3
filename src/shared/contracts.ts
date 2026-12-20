@@ -1,5 +1,12 @@
 export interface BootstrapStatus { appVersion:string; platform:string; databasePath:string; databaseReady:boolean; schemaVersion:number; legacyDatabase:boolean }
 export interface DiagnosticsReport { generatedAt:string; compactText:string; fullText:string; logDirectory:string }
+export interface IngestionDiagnosticsSnapshot {
+ enabled:boolean; committedBatches:number; failedBatches:number; completeLines:number; lastBatchLines:number;
+ writerWaitP95UpperMs:number|null; transactionP95UpperMs:number|null; maxWriterHoldMs:number;
+ serviceLinesPerSecond:number; recentLinesPerSecond:number; recentRates:number[]; lastCommitAgeSeconds:number|null;
+ notifications:number; coalescedNotifications:number; activeLog:string|null; committedOffset:number|null;
+ fileSize:number|null; backlogBytes:number|null; databaseBytes:number; walBytes:number;
+}
 export interface FriendsSyncCharacter { character:string; server:string; fileName:string; friends:string[]; hasFriendsSection:boolean }
 export interface FriendsSyncSnapshot { directory:string; characters:FriendsSyncCharacter[] }
 export interface FriendsEditResult { sourceCharacter:string; friendCount:number; backupPath:string }

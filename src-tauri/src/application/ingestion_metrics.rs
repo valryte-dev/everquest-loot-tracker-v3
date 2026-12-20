@@ -1,8 +1,9 @@
 //! Opt-in, process-local telemetry. No SQL, filesystem, or per-line logging.
 use serde::Serialize;
 use std::{
+    collections::VecDeque,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Mutex, OnceLock,
     },
     time::{Duration, Instant},
@@ -21,8 +22,26 @@ pub(super) fn notification(queue_full: bool) {
 }
 
 pub(super) fn enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("ELT_INGESTION_METRICS").as_deref() == Ok("1"))
+    enabled_flag().load(Ordering::Relaxed)
+}
+
+fn enabled_flag() -> &'static AtomicBool {
+    static ENABLED: OnceLock<AtomicBool> = OnceLock::new();
+    ENABLED.get_or_init(|| {
+        AtomicBool::new(std::env::var("ELT_INGESTION_METRICS").as_deref() == Ok("1"))
+    })
+}
+
+pub(super) fn set_enabled(value: bool) {
+    let previous = enabled_flag().swap(value, Ordering::Relaxed);
+    if value && !previous {
+        let mut window = state()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        window.last_report = Instant::now();
+        window.previous_lines = window.total.complete_lines;
+        window.previous_bytes = window.total.committed_bytes;
+    }
 }
 
 #[derive(Default, Debug, Clone, Serialize)]
@@ -92,6 +111,8 @@ struct Window {
     last_report: Instant,
     previous_lines: u64,
     previous_bytes: u64,
+    last_commit: Option<Instant>,
+    rates: VecDeque<f64>,
 }
 
 fn state() -> &'static Mutex<Window> {
@@ -102,6 +123,8 @@ fn state() -> &'static Mutex<Window> {
             last_report: Instant::now(),
             previous_lines: 0,
             previous_bytes: 0,
+            last_commit: None,
+            rates: VecDeque::new(),
         })
     })
 }
@@ -164,6 +187,9 @@ impl Drop for Batch {
         let mut window = state()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.committed_offset.is_some() {
+            window.last_commit = Some(Instant::now());
+        }
         let total = &mut window.total;
         total.bytes_read += self.bytes_read;
         total.connections += self.connections;
@@ -213,8 +239,99 @@ impl Drop for Batch {
             window.previous_lines = window.total.complete_lines;
             window.previous_bytes = window.total.committed_bytes;
             window.last_report = Instant::now();
+            window.rates.push_back(lines_per_sec);
+            if window.rates.len() > 30 {
+                window.rates.pop_front();
+            }
         }
     }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticsSnapshot {
+    enabled: bool,
+    committed_batches: u64,
+    failed_batches: u64,
+    complete_lines: u64,
+    last_batch_lines: u64,
+    writer_wait_p95_upper_ms: Option<u64>,
+    transaction_p95_upper_ms: Option<u64>,
+    max_writer_hold_ms: f64,
+    service_lines_per_second: f64,
+    recent_lines_per_second: f64,
+    recent_rates: Vec<f64>,
+    last_commit_age_seconds: Option<u64>,
+    notifications: u64,
+    coalesced_notifications: u64,
+    active_log: Option<String>,
+    committed_offset: Option<u64>,
+    file_size: Option<u64>,
+    backlog_bytes: Option<u64>,
+    database_bytes: u64,
+    wal_bytes: u64,
+}
+
+pub(super) fn diagnostics(
+    database: &crate::infrastructure::database::Database,
+    database_path: &std::path::Path,
+) -> Result<DiagnosticsSnapshot, String> {
+    let connection = database.connect().map_err(|error| error.to_string())?;
+    let (active_log,committed_offset):(Option<String>,Option<String>)=connection.query_row(
+        "SELECT (SELECT value FROM app_settings WHERE key='active_log_path'),(SELECT value FROM app_settings WHERE key='active_log_offset')",[],|row|Ok((row.get(0)?,row.get(1)?))
+    ).map_err(|error|error.to_string())?;
+    let committed_offset = committed_offset.and_then(|offset| offset.parse::<u64>().ok());
+    let file_size = active_log
+        .as_ref()
+        .and_then(|path| std::fs::metadata(path).ok().map(|metadata| metadata.len()));
+    let backlog_bytes = file_size
+        .zip(committed_offset)
+        .map(|(size, offset)| size.saturating_sub(offset));
+    let mut wal_path = database_path.as_os_str().to_os_string();
+    wal_path.push("-wal");
+    let db_size = std::fs::metadata(database_path).map_or(0, |metadata| metadata.len());
+    let wal_size = std::fs::metadata(wal_path).map_or(0, |metadata| metadata.len());
+    let window = state()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let total = &window.total;
+    let last_commit_age_seconds = window.last_commit.map(|at| at.elapsed().as_secs());
+    let recent_lines_per_second = if last_commit_age_seconds.is_some_and(|age| age <= 10) {
+        let elapsed = window.last_report.elapsed().as_secs_f64();
+        if elapsed >= 1.0 {
+            (total.complete_lines - window.previous_lines) as f64 / elapsed
+        } else {
+            window.rates.back().copied().unwrap_or(0.0)
+        }
+    } else {
+        0.0
+    };
+    Ok(DiagnosticsSnapshot {
+        enabled: enabled(),
+        committed_batches: total.committed_batches,
+        failed_batches: total.failed_batches,
+        complete_lines: total.complete_lines,
+        last_batch_lines: total.last_batch_lines,
+        writer_wait_p95_upper_ms: total.writer_wait_histogram.p95_upper_ms(),
+        transaction_p95_upper_ms: total.transaction_histogram.p95_upper_ms(),
+        max_writer_hold_ms: total.max_writer_hold_us as f64 / 1000.0,
+        service_lines_per_second: if total.transaction_us > 0 {
+            total.complete_lines as f64 / (total.transaction_us as f64 / 1_000_000.0)
+        } else {
+            0.0
+        },
+        recent_lines_per_second,
+        recent_rates: window.rates.iter().copied().collect(),
+        last_commit_age_seconds,
+        notifications: NOTIFICATIONS.load(Ordering::Relaxed),
+        coalesced_notifications: NOTIFICATIONS_QUEUE_FULL.load(Ordering::Relaxed),
+        active_log,
+        committed_offset,
+        file_size,
+        backlog_bytes,
+        database_bytes: db_size,
+        wal_bytes: wal_size,
+    })
 }
 
 #[cfg(test)]
@@ -236,5 +353,31 @@ mod tests {
             histogram.record(Duration::from_millis(500));
         }
         assert_eq!(histogram.p95_upper_ms(), Some(10));
+    }
+
+    #[test]
+    fn diagnostics_reports_actual_file_backlog_without_changing_cursor() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("loot.db");
+        let database = crate::infrastructure::database::Database::open(&path).unwrap();
+        database.migrate().unwrap();
+        let log = directory.path().join("eqlog_Tester_P1999Green.txt");
+        std::fs::write(&log, b"0123456789").unwrap();
+        let db = database.connect().unwrap();
+        db.execute("INSERT INTO app_settings(key,value) VALUES('active_log_path',?1),('active_log_offset','4') ON CONFLICT(key) DO UPDATE SET value=excluded.value",[log.display().to_string()]).unwrap();
+        let view = diagnostics(&database, &path).unwrap();
+        assert_eq!(view.file_size, Some(10));
+        assert_eq!(view.committed_offset, Some(4));
+        assert_eq!(view.backlog_bytes, Some(6));
+        assert!(view.database_bytes > 0);
+        assert_eq!(
+            db.query_row(
+                "SELECT value FROM app_settings WHERE key='active_log_offset'",
+                [],
+                |row| row.get::<_, String>(0)
+            )
+            .unwrap(),
+            "4"
+        );
     }
 }
