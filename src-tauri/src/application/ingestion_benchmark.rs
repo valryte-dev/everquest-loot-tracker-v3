@@ -461,6 +461,170 @@ fn shadow_restores_pending_proc_after_restart_and_detects_replacement() {
 }
 
 #[test]
+fn scanner_shadow_shares_generation_and_checks_same_size_replacement_in_directory() {
+    crate::application::log_source_identity::with_shadow_for_test(|| {
+        for history_first in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let database = Database::open(dir.path().join("loot.db")).unwrap();
+            database.migrate().unwrap();
+            let log = dir.path().join("eqlog_Tester_P1999Green.txt");
+            let content = fixture(0, 1, true);
+            fs::write(&log, content.as_bytes()).unwrap();
+            let db = database.connect().unwrap();
+            let mut live_tracker = fixture_tracker(dir.path());
+            let mut history_tracker =
+                DotTracker::new(SpellCatalog::open(dir.path().join("spells.db")).unwrap());
+            let mut offsets = HashMap::from([(log.clone(), 0)]);
+            let mut mobs = HashMap::new();
+            let mut live = || {
+                while offsets[&log] < content.len() as u64 {
+                    let before = offsets[&log];
+                    process_log_internal(
+                        &database,
+                        &log,
+                        &mut offsets,
+                        &mut mobs,
+                        Some(&mut live_tracker),
+                    )
+                    .unwrap();
+                    assert!(offsets[&log] > before);
+                }
+            };
+            let mut history = || {
+                super::scan_history_file(&database, &log).unwrap();
+                super::scan_experience_backfill_file(&database, &log).unwrap();
+                super::scan_death_report_file(&database, &log).unwrap();
+                super::scan_damage_file_with_dots(&database, &log, &mut history_tracker).unwrap();
+            };
+            if history_first {
+                history();
+                live();
+            } else {
+                live();
+                history();
+            }
+            assert_eq!(scalar(&db, "SELECT COUNT(*) FROM log_sources"), 1);
+            assert_eq!(
+                scalar(&db, "SELECT COUNT(*) FROM log_source_scanner_cursors"),
+                4
+            );
+            assert_eq!(
+                scalar(
+                    &db,
+                    "SELECT MIN(byte_offset) FROM log_source_scanner_cursors"
+                ),
+                content.len() as i64
+            );
+            assert_eq!(
+                scalar(&db, "SELECT live_offset FROM log_sources"),
+                content.len() as i64
+            );
+            assert_eq!(
+                scalar(&db, "SELECT verified_offset FROM log_source_scan_state"),
+                content.len() as i64
+            );
+            assert_eq!(
+                scalar(
+                    &db,
+                    "SELECT SUM(mismatch_count) FROM log_source_scanner_cursors"
+                ),
+                0
+            );
+            assert_eq!(
+                scalar(&db, "SELECT SUM(mismatch_count) FROM log_sources"),
+                0
+            );
+            assert_eq!(scalar(&db, "SELECT SUM(damage) FROM damage_events"), 375);
+            assert_eq!(scalar(&db, "SELECT COUNT(*) FROM damage_events"), 6);
+            assert_eq!(scalar(&db, "SELECT COUNT(*) FROM loot_drops"), 1);
+            assert_eq!(
+                scalar(&db, "SELECT COUNT(*) FROM experience_gain_events"),
+                1
+            );
+            assert_eq!(scalar(&db, "SELECT COUNT(*) FROM cleric_heal_calls"), 1);
+            // No legacy scanner needs work by size. The directory safety
+            // observation must still recognize this same-size replacement.
+            fs::write(&log, vec![b'x'; content.len()]).unwrap();
+            super::scan_history_directory(&database, dir.path()).unwrap();
+            assert_eq!(scalar(&db, "SELECT COUNT(*) FROM log_sources"), 2);
+            assert_eq!(scalar(&db,"SELECT COUNT(*) FROM log_source_scanner_cursors WHERE source_id=(SELECT MAX(id) FROM log_sources) AND byte_offset=0 AND mismatch_count=1"),4);
+            assert_eq!(scalar(&db, "SELECT SUM(damage) FROM damage_events"), 375);
+        }
+    });
+}
+
+#[test]
+fn scanner_cursor_and_fingerprint_rollback_with_legacy_transaction() {
+    crate::application::log_source_identity::with_shadow_for_test(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let database = Database::open(dir.path().join("loot.db")).unwrap();
+        database.migrate().unwrap();
+        let log = dir.path().join("eqlog_Tester_P1999Green.txt");
+        let first = "[Sat Sep 05 10:00:00 2026] You have entered Old Sebilis.\n";
+        fs::write(&log, first.repeat(20)).unwrap();
+        super::scan_history_file(&database, &log).unwrap();
+        let db = database.connect().unwrap();
+        let initial = scalar(&db, "SELECT byte_offset FROM log_source_scanner_cursors");
+        let initial_rows = scalar(&db, "SELECT COUNT(*) FROM character_zone_history");
+        let original_hash: Vec<u8> = db
+            .query_row("SELECT checkpoint FROM log_source_scan_state", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        OpenOptions::new()
+            .append(true)
+            .open(&log)
+            .unwrap()
+            .write_all(
+                "[Sat Sep 05 10:00:01 2026] You have entered Kael Drakkel.\n"
+                    .repeat(20)
+                    .as_bytes(),
+            )
+            .unwrap();
+        db.execute_batch("CREATE TRIGGER scanner_failure BEFORE UPDATE ON log_history_cursors BEGIN SELECT RAISE(ABORT,'injected scanner failure'); END;").unwrap();
+        assert!(super::scan_history_file(&database, &log).is_err());
+        assert_eq!(
+            scalar(&db, "SELECT byte_offset FROM log_source_scanner_cursors"),
+            initial
+        );
+        assert_eq!(
+            scalar(&db, "SELECT verified_offset FROM log_source_scan_state"),
+            initial
+        );
+        assert_eq!(
+            scalar(&db, "SELECT byte_offset FROM log_history_cursors"),
+            initial
+        );
+        assert_eq!(
+            scalar(&db, "SELECT COUNT(*) FROM character_zone_history"),
+            initial_rows
+        );
+        assert_eq!(
+            db.query_row("SELECT checkpoint FROM log_source_scan_state", [], |row| {
+                row.get::<_, Vec<u8>>(0)
+            })
+            .unwrap(),
+            original_hash
+        );
+        db.execute_batch("DROP TRIGGER scanner_failure;").unwrap();
+        super::scan_history_file(&database, &log).unwrap();
+        let end = fs::metadata(&log).unwrap().len() as i64;
+        assert_eq!(
+            scalar(&db, "SELECT byte_offset FROM log_source_scanner_cursors"),
+            end
+        );
+        assert_eq!(
+            scalar(&db, "SELECT verified_offset FROM log_source_scan_state"),
+            end
+        );
+        assert_eq!(
+            scalar(&db, "SELECT COUNT(*) FROM character_zone_history"),
+            initial_rows + 20
+        );
+    });
+}
+
+#[test]
 #[ignore = "opt-in performance benchmark; disposable database"]
 fn mixed_live_ingestion_baseline() {
     let rounds = setting("ELT_BENCH_ROUNDS", 300, 1, 100_000);
@@ -780,10 +944,30 @@ fn mixed_live_ingestion_baseline() {
         "SELECT COALESCE(SUM(mismatch_count),0) FROM log_sources",
     );
     let shadow_offset = scalar(&db, "SELECT COALESCE(MAX(live_offset),0) FROM log_sources");
-    assert_eq!(shadow_generations, i64::from(source_shadow));
+    let shadow_scanners = scalar(&db, "SELECT COUNT(*) FROM log_source_scanner_cursors");
+    let scanner_mismatches = scalar(
+        &db,
+        "SELECT COALESCE(SUM(mismatch_count),0) FROM log_source_scanner_cursors",
+    );
+    let scanner_offset = scalar(
+        &db,
+        "SELECT COALESCE(MAX(byte_offset),0) FROM log_source_scanner_cursors",
+    );
+    assert_eq!(
+        shadow_generations,
+        i64::from(source_shadow) + i64::from(source_shadow && contention)
+    );
     assert_eq!(shadow_mismatches, 0);
+    assert_eq!(shadow_scanners, i64::from(source_shadow && contention));
+    assert_eq!(scanner_mismatches, 0);
     if source_shadow {
         assert_eq!(shadow_offset, persisted_offset);
+        if contention {
+            assert_eq!(
+                scanner_offset,
+                fs::metadata(&history_log).unwrap().len() as i64
+            );
+        }
     }
     waits.sort_unstable();
     let percentile = |p: usize| waits[(waits.len() * p).div_ceil(100) - 1].as_secs_f64() * 1000.0;
@@ -802,7 +986,7 @@ fn mixed_live_ingestion_baseline() {
         let rows=statement.query_map([],|row|row.get::<_,String>(3)).unwrap().collect::<Result<Vec<_>,_>>().unwrap();
         (name,rows)
     }).collect::<std::collections::BTreeMap<_,_>>();
-    let shadow_result = json!({"enabled":source_shadow,"generations":shadow_generations,"mismatches":shadow_mismatches,"offset":shadow_offset});
+    let shadow_result = json!({"enabled":source_shadow,"generations":shadow_generations,"mismatches":shadow_mismatches,"offset":shadow_offset,"scannerCursors":shadow_scanners,"scannerMismatches":scanner_mismatches,"scannerOffset":scanner_offset});
     println!(
         "INGESTION_BENCHMARK_JSON {}",
         json!({

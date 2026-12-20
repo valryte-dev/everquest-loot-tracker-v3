@@ -24,6 +24,7 @@ The architecture work was delivered as additive, independently tagged checkpoint
 | `pre-spam-ingestion-2026-11-01` | Baseline before metadata-gated backlog reconciliation, slower safety sweeps, detached-meter refresh coalescing, and pausing observed-player proc inference |
 | `pre-high-throughput-ingestion-2026-12-20` | Baseline including unreleased features, before high-throughput ingestion telemetry and benchmarking (52d9ae6). |
 | `pre-log-source-identity-2026-12-20` | Verified schema-60 throughput baseline before shadow source identity and restart state (`0ab206d`). |
+| `pre-log-scanner-shadow-2026-12-20` | Verified schema-61 live-generation shadow and restart-state baseline (`aa63a02`). |
 
 ## High-throughput ingestion branch checkpoints (2026-12-20)
 
@@ -47,6 +48,8 @@ Schema 59 adds only a partial index on `proc_occurrences(dot_application_id)` fo
 Schema 60 adds only a partial index on active DoT applications, keyed by source file, case-insensitive target name and source offset. This bounds target closure to the active subset without rewriting records. Older builds can safely ignore the index and it may remain on code rollback.
 
 Schema 61 adds only `log_sources` and `log_source_aliases` for opt-in live generation comparison and committed attribution context. Existing source paths, offsets and event keys remain the authoritative storage. Leave the tables in place when rolling application code back; older builds ignore them. Unset `ELT_LOG_SOURCE_SHADOW` (or set it to `0`) before starting the current executable to disable experimental runtime observation. This is not a migration of existing combat/loot records or a generation-aware event cutover.
+
+Schema 62 adds `log_source_scan_state` and `log_source_scanner_cursors`; it seeds the first only from previously observed shadow generations. All four existing historical cursors and their event tables are unchanged. Historical and live fingerprints share the physical generation, but only the historical high water is stored in the new state table so live commits retain one shadow row update. Older code ignores the new tables; a later upgrade can conservatively adopt a generation created by schema-61 code during rollback. The explicit XP and damage rebuild operations rewind their derived shadow cursors with the corresponding legacy cursor reset. Leave both new tables in place for code rollback. The opt-in flag is unchanged.
 
 ## Combat schema compatibility
 

@@ -146,3 +146,22 @@ The initial shadow paired benchmarks sustained 5,000/sec but p95 ranged 44.4–5
 | Logical database bytes | 126,590,976 | 126,844,928 |
 
 Both runs had 3,750,000 damage, 60,000 outgoing damage rows, 10,000 encounters/procs/DoTs/XP/CH/loot events, zero duplicates and zero remaining bytes. The enabled registry contained one generation, zero disagreements, and the exact committed legacy cursor (14,190,000 bytes). The shadow-on real OS notification smoke also passed, 21,000 lines, 76 notifications, export observed, 197.2/207.6 ms p95/p99 including coalescing and zero final backlog. Raw initial and optimized comparisons: [source identity benchmark](source-identity-benchmark-2026-12-20.json). These runs establish no measurable sustained throughput degradation for the initial shadow stage, not an absolute zero-overhead guarantee for full rotation or a future cutover. The remaining legacy event-key collision, historical generation cursors, evidence resolver, copied-database rollback and full desktop/endurance verification are still gates. No activation or public release made.
+
+### Schema-62 historical scanner shadows
+
+All four historical consumers now track independent generation-scoped offsets beside the live cursor. The same physical generation is validated against the highest live or historical fingerprint, with no additional live row update. A directory safety check in opt-in mode detects same-size replacements even when all legacy scanner offsets equal the file size. Historical commits hash bounded samples of the complete buffered records, avoid per-line SQL, and roll back the scanner cursor and fingerprint with the legacy cursor. Explicit XP and damage rebuilds rewind only their corresponding derived shadow cursors. Old-build-adopted rows use conservative unverified bootstrap rules; no event identities are replaced.
+
+Tests exercise historical-first/live-first processing in both orders, exact damage/proc/loot/XP/CH parity, same-size replacement detection (all four new scanner offsets remain zero), alias recognition and explicit rewind, and scanner transaction failure/retry preserving the prior fingerprint. Full validation: 289 Rust tests, 228 frontend tests, formatting, strict Clippy, TypeScript and standalone Windows build passed at 15:13:33 Mountain time. Rollback: `pre-log-scanner-shadow-2026-12-20` (`aa63a02`).
+
+Same-binary mixed-writer release benchmark (210,000 live lines at 5,000/sec; 100,000 history records):
+
+| Metric | Shadow off | Live and history shadow on |
+|---|---:|---:|
+| Wall throughput (lines/sec) | 5,001.75 | 5,001.55 |
+| Append p95 | 50.1 ms | 47.4 ms |
+| Append p99 | 75.2 ms | 76.7 ms |
+| Service throughput (lines/sec) | 7,542.2 | 7,520.4 |
+| Interactive writer wait p95 | 21.9 ms | 25.4 ms |
+| Max writer hold | 49.0 ms | 52.0 ms |
+
+Both runs matched the persisted oracle and drained all bytes. Enabled mode had two physical generations, one historical scanner cursor at exactly 5,700,000 bytes and a live cursor at 14,190,000 bytes, zero disagreements and zero duplicate damage offsets. No meaningful sustained throughput penalty in this test; small latency variation is measured rather than assumed zero. Raw results: [scanner shadow benchmark](scanner-shadow-benchmark-2026-12-20.json). The mode remains opt-in; actual event identities, protected/purged ranges, and legacy read paths have not been switched.

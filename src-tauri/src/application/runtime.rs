@@ -1107,10 +1107,16 @@ pub fn rebuild_experience_history(
     }
     {
         let _writer_guard = database.writer_guard();
-        let connection = database.connect().map_err(|error| error.to_string())?;
-        connection
+        let mut connection = database.connect().map_err(|error| error.to_string())?;
+        let transaction = connection.transaction().map_err(|e| e.to_string())?;
+        transaction
             .execute("DELETE FROM experience_backfill_cursors", [])
             .map_err(|error| error.to_string())?;
+        super::log_source_identity::rewind_scanner(
+            &transaction,
+            super::log_source_identity::Scanner::Experience,
+        )?;
+        transaction.commit().map_err(|e| e.to_string())?;
     }
 
     let mut paths = fs::read_dir(&directory)
@@ -1243,14 +1249,21 @@ pub fn rescan_damage(
     });
 
     {
-        let connection = database.connect().map_err(|error| error.to_string())?;
-        connection
+        let _writer_guard = database.writer_guard();
+        let mut connection = database.connect().map_err(|error| error.to_string())?;
+        let transaction = connection.transaction().map_err(|e| e.to_string())?;
+        transaction
             .execute_batch(
                 "DELETE FROM cleric_heal_calls;
                  DELETE FROM damage_encounters WHERE is_protected=0;
                  DELETE FROM damage_scan_cursors;",
             )
             .map_err(|error| error.to_string())?;
+        super::log_source_identity::rewind_scanner(
+            &transaction,
+            super::log_source_identity::Scanner::Damage,
+        )?;
+        transaction.commit().map_err(|e| e.to_string())?;
     }
 
     let mut inserted = 0;
@@ -1316,6 +1329,7 @@ fn scan_history_directory(
     paths.sort();
 
     let connection = database.connect().map_err(|error| error.to_string())?;
+    let shadow = super::log_source_identity::enabled();
     let mut planned = Vec::with_capacity(paths.len());
     for path in paths {
         let size = fs::metadata(&path)
@@ -1346,7 +1360,7 @@ fn scan_history_directory(
             deaths: cursors.2 != size,
             damage: cursors.3 != size,
         };
-        planned.push((path, needs));
+        planned.push((path, needs, shadow.then_some((size, cursors))));
     }
     drop(connection);
 
@@ -1354,7 +1368,36 @@ fn scan_history_directory(
         files: planned.len(),
         inserted: 0,
     };
-    for (path, needs) in planned {
+    for (path, needs, shadow_current) in planned {
+        if let Some((size, cursors)) = shadow_current {
+            use super::log_source_identity::Scanner;
+            let scanners = [
+                (Scanner::History, cursors.0),
+                (Scanner::Experience, cursors.1),
+                (Scanner::Deaths, cursors.2),
+                (Scanner::Damage, cursors.3),
+            ];
+            let idle: Vec<_> = scanners
+                .into_iter()
+                .filter(|(_, offset)| *offset == size)
+                .collect();
+            if !idle.is_empty() {
+                let mut file = File::open(&path).map_err(|e| e.to_string())?;
+                let actual_size = file.metadata().map_err(|e| e.to_string())?.len();
+                let _guard = database.writer_guard();
+                let mut connection = database.connect().map_err(|e| e.to_string())?;
+                let transaction = connection.transaction().map_err(|e| e.to_string())?;
+                super::log_source_identity::observe_idle_scans(
+                    &transaction,
+                    &mut file,
+                    &path.display().to_string(),
+                    &character_from_log(&path).unwrap_or_else(|| "Unknown".into()),
+                    actual_size,
+                    &idle,
+                )?;
+                transaction.commit().map_err(|e| e.to_string())?;
+            }
+        }
         if !needs.any() {
             continue;
         }
@@ -1463,6 +1506,36 @@ fn drain_history_batches(
     }
 }
 
+fn begin_scan_shadow(
+    connection: &rusqlite::Connection,
+    file: &mut File,
+    source: &str,
+    character: &str,
+    size: u64,
+    offset: u64,
+    scanner: super::log_source_identity::Scanner,
+) -> Result<Option<super::log_source_identity::ScanObservation>, String> {
+    if !super::log_source_identity::enabled() {
+        return Ok(None);
+    }
+    let observation = super::log_source_identity::observe_scan(
+        connection, file, source, character, size, scanner, offset,
+    )?;
+    Ok(observation.agrees(offset).then_some(observation))
+}
+
+fn finish_scan_shadow(
+    connection: &rusqlite::Connection,
+    observation: Option<super::log_source_identity::ScanObservation>,
+    file: &mut File,
+    end: u64,
+) -> Result<(), String> {
+    if let Some(observation) = observation {
+        super::log_source_identity::commit_scan(connection, &observation, file, end)?;
+    }
+    Ok(())
+}
+
 fn scan_history_batch(database: &Database, path: &Path, end: u64) -> Result<(usize, bool), String> {
     let character = character_from_log(path).unwrap_or_else(|| "Unknown".into());
     let source = path.display().to_string();
@@ -1481,16 +1554,28 @@ fn scan_history_batch(database: &Database, path: &Path, end: u64) -> Result<(usi
         .unwrap_or(0);
     let mut line_offset = if size < saved_offset { 0 } else { saved_offset };
     let end = end.min(size);
-    if line_offset >= end {
+    if line_offset >= end && !super::log_source_identity::enabled() {
         return Ok((0, false));
     }
-
-    file.seek(SeekFrom::Start(line_offset))
-        .map_err(|error| error.to_string())?;
-    let mut reader = BufReader::new(file.take(end - line_offset));
     let transaction = connection
         .transaction()
         .map_err(|error| error.to_string())?;
+    let mut shadow = begin_scan_shadow(
+        &transaction,
+        &mut file,
+        &source,
+        &character,
+        size,
+        line_offset,
+        super::log_source_identity::Scanner::History,
+    )?;
+    if line_offset >= end {
+        transaction.commit().map_err(|e| e.to_string())?;
+        return Ok((0, false));
+    }
+    file.seek(SeekFrom::Start(line_offset))
+        .map_err(|error| error.to_string())?;
+    let mut reader = BufReader::new(file.take(end - line_offset));
     let mut inserted = 0;
     let mut line_bytes = Vec::new();
     let mut budget = HistoryBudget::new(line_offset);
@@ -1513,12 +1598,21 @@ fn scan_history_batch(database: &Database, path: &Path, end: u64) -> Result<(usi
                 &event,
             )?;
         }
+        if let Some(observation) = shadow.as_mut() {
+            observation.record(&line_bytes, record.bytes);
+        }
         line_offset += record.bytes;
         if budget.record(line_offset) {
             more = line_offset < end;
             break;
         }
     }
+    finish_scan_shadow(
+        &transaction,
+        shadow,
+        reader.get_mut().get_mut(),
+        line_offset,
+    )?;
     transaction
         .execute(
             "INSERT INTO log_history_cursors(source_file,character_name,byte_offset,file_size,scanned_at)
@@ -1580,16 +1674,28 @@ fn scan_experience_backfill_batch(
         .unwrap_or(0);
     let mut line_offset = if size < saved_offset { 0 } else { saved_offset };
     let end = end.min(size);
-    if line_offset >= end {
+    if line_offset >= end && !super::log_source_identity::enabled() {
         return Ok((0, false));
     }
-
-    file.seek(SeekFrom::Start(line_offset))
-        .map_err(|error| error.to_string())?;
-    let mut reader = BufReader::new(file.take(end - line_offset));
     let transaction = connection
         .transaction()
         .map_err(|error| error.to_string())?;
+    let mut shadow = begin_scan_shadow(
+        &transaction,
+        &mut file,
+        &source,
+        &character,
+        size,
+        line_offset,
+        super::log_source_identity::Scanner::Experience,
+    )?;
+    if line_offset >= end {
+        transaction.commit().map_err(|e| e.to_string())?;
+        return Ok((0, false));
+    }
+    file.seek(SeekFrom::Start(line_offset))
+        .map_err(|error| error.to_string())?;
+    let mut reader = BufReader::new(file.take(end - line_offset));
     let mut inserted = 0;
     let mut line_bytes = Vec::new();
     let mut budget = HistoryBudget::new(line_offset);
@@ -1660,12 +1766,21 @@ fn scan_experience_backfill_batch(
                 _ => {}
             }
         }
+        if let Some(observation) = shadow.as_mut() {
+            observation.record(&line_bytes, record.bytes);
+        }
         line_offset += record.bytes;
         if budget.record(line_offset) {
             more = line_offset < end;
             break;
         }
     }
+    finish_scan_shadow(
+        &transaction,
+        shadow,
+        reader.get_mut().get_mut(),
+        line_offset,
+    )?;
     transaction
         .execute(
             "INSERT INTO experience_backfill_cursors(
@@ -1721,16 +1836,28 @@ fn scan_death_report_batch(
         context.pop_front();
     }
     let end = end.min(size);
-    if line_offset >= end {
+    if line_offset >= end && !super::log_source_identity::enabled() {
         return Ok((0, false));
     }
-
-    file.seek(SeekFrom::Start(line_offset))
-        .map_err(|error| error.to_string())?;
-    let mut reader = BufReader::new(file.take(end - line_offset));
     let transaction = connection
         .transaction()
         .map_err(|error| error.to_string())?;
+    let mut shadow = begin_scan_shadow(
+        &transaction,
+        &mut file,
+        &source,
+        &character,
+        size,
+        line_offset,
+        super::log_source_identity::Scanner::Deaths,
+    )?;
+    if line_offset >= end {
+        transaction.commit().map_err(|e| e.to_string())?;
+        return Ok((0, false));
+    }
+    file.seek(SeekFrom::Start(line_offset))
+        .map_err(|error| error.to_string())?;
+    let mut reader = BufReader::new(file.take(end - line_offset));
     let mut inserted = 0;
     let mut line_bytes = Vec::new();
     let mut budget = HistoryBudget::new(line_offset);
@@ -1783,6 +1910,9 @@ fn scan_death_report_batch(
         while context.len() > CONTEXT_LINES {
             context.pop_front();
         }
+        if let Some(observation) = shadow.as_mut() {
+            observation.record(&line_bytes, record.bytes);
+        }
         line_offset += record.bytes;
         if budget.record(line_offset) {
             more = line_offset < end;
@@ -1792,6 +1922,12 @@ fn scan_death_report_batch(
 
     let context_json = serde_json::to_string(&context.iter().cloned().collect::<Vec<_>>())
         .map_err(|error| error.to_string())?;
+    finish_scan_shadow(
+        &transaction,
+        shadow,
+        reader.get_mut().get_mut(),
+        line_offset,
+    )?;
     transaction
         .execute(
             "INSERT INTO death_report_scan_cursors(
@@ -1862,16 +1998,28 @@ fn scan_damage_batch(
         .unwrap_or(0);
     let mut line_offset = if size < saved_offset { 0 } else { saved_offset };
     let end = end.min(size);
-    if line_offset >= end {
+    if line_offset >= end && !super::log_source_identity::enabled() {
         return Ok((0, false));
     }
-
-    file.seek(SeekFrom::Start(line_offset))
-        .map_err(|error| error.to_string())?;
-    let mut reader = BufReader::new(file.take(end - line_offset));
     let transaction = connection
         .transaction()
         .map_err(|error| error.to_string())?;
+    let mut shadow = begin_scan_shadow(
+        &transaction,
+        &mut file,
+        &source,
+        &character,
+        size,
+        line_offset,
+        super::log_source_identity::Scanner::Damage,
+    )?;
+    if line_offset >= end {
+        transaction.commit().map_err(|e| e.to_string())?;
+        return Ok((0, false));
+    }
+    file.seek(SeekFrom::Start(line_offset))
+        .map_err(|error| error.to_string())?;
+    let mut reader = BufReader::new(file.take(end - line_offset));
     let suppressed_ranges =
         load_suppressed_combat_ranges(&transaction, &source, line_offset as i64)?;
     let mut inserted = 0;
@@ -2085,6 +2233,9 @@ fn scan_damage_batch(
                 )?;
             }
         }
+        if let Some(observation) = shadow.as_mut() {
+            observation.record(&line_bytes, record.bytes);
+        }
         line_offset += record.bytes;
         if budget.record(line_offset) {
             more = line_offset < end;
@@ -2092,6 +2243,12 @@ fn scan_damage_batch(
         }
     }
 
+    finish_scan_shadow(
+        &transaction,
+        shadow,
+        reader.get_mut().get_mut(),
+        line_offset,
+    )?;
     transaction
         .execute(
             "INSERT INTO damage_scan_cursors(
