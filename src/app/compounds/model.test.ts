@@ -1,6 +1,6 @@
 import {describe,expect,it} from "vitest";
 import type {MasterItem,Split} from "../../shared/contracts";
-import {blockingCompoundComponents,canCreateCompoundProject,compoundOwners,compoundPotentialOwners,compoundSplitSaleAllocations,discordContributionSummary,eligibleProjectSplits,masterForItemName,mergeTemplateComponents,normalizeWorkspace,projectWarnings,receivedAfterAssignment,receivedAfterChoosingSplit,type CompoundProject,type CompoundTemplate} from "./model";
+import {blockingCompoundComponents,canCreateCompoundProject,compoundOwners,compoundPotentialOwners,compoundSplitSaleAllocations,discordContributionSummary,eligibleProjectSplits,existingSplitCandidates,planExistingSplitContributions,masterForItemName,mergeTemplateComponents,normalizeWorkspace,projectWarnings,receivedAfterAssignment,receivedAfterChoosingSplit,type CompoundProject,type CompoundTemplate} from "./model";
 
 const items:MasterItem[]=[
  {id:101,name:"A Blue Throne",valuePp:12000,count30d:4,lastSeen:"today",manual:false,source:"inventory"},
@@ -44,6 +44,33 @@ describe("compound workspace model",()=>{
   expect(restored.projects[0].components[1]).toMatchObject({required:1,received:0,source:"personal",sourceRef:null,contributors:[]});
   const assigned=normalizeWorkspace({projects:[{id:"p",name:"Set",components:[{itemName:"A Blue Throne",required:2,received:0,source:"personal",contributors:["Wes"]}]}]},items);
   expect(assigned.projects[0].components[0].received).toBe(1);
+ });
+ it("fills missing compound units with distinct eligible held splits without adding recipe rows",()=>{
+  const workspace=normalizeWorkspace({projects:[
+   {id:"p",name:"Set",components:[
+    {id:"blue-a",itemName:"A Blue Throne",required:2,received:0,valuePp:10000},
+    {id:"already",itemName:"A White Throne",required:1,received:1,source:"personal",contributors:["Owner"]},
+   ]},
+   {id:"other",name:"Other",components:[{itemName:"A Blue Throne",source:"split",sourceRef:"reserved",contributors:["Other"]}]},
+  ]},items);
+  const project=workspace.projects[0];
+  const split=(key:string,itemName="A Blue Throne",payoutValuePp?:number):Split=>({key,itemName,addedAt:"2026-12-19",attendees:[key],payoutValuePp,marketValuePp:12000});
+  const candidates=existingSplitCandidates(project,workspace,[
+   split("one","A Blue Throne",0),split("two"),split("three"),
+   split("reserved"),split("white","A White Throne"),split("unrelated","A Red Crown"),
+   {...split("wrong-id"),itemId:202},
+  ],items);
+  expect(candidates.map(row=>row.split.key).sort()).toEqual(["one","three","two"]);
+  const plan=planExistingSplitContributions(project,candidates,new Set(["one","two"]));
+  expect(plan.appliedKeys).toEqual(["one","two"]);
+  expect(plan.project.components).toHaveLength(project.components.length);
+  expect(plan.project.components[0]).toMatchObject({id:"blue-a",source:"split",sourceRef:"one",received:1,valuePp:0,contributors:["one"]});
+  expect(plan.project.components[1]).toMatchObject({id:"blue-a:unit:2",source:"split",sourceRef:"two",received:1,valuePp:12000,contributors:["two"]});
+  expect(plan.project.components[2]).toEqual(project.components[2]);
+  expect(project.components[0].received).toBe(0);
+  expect(planExistingSplitContributions(project,candidates,new Set(["one","two","three"])).appliedKeys).toHaveLength(2);
+  expect(existingSplitCandidates(plan.project,{...workspace,projects:[plan.project,workspace.projects[1]]},[split("three")],items)).toEqual([]);
+  expect(existingSplitCandidates({...project,status:"sold"},workspace,[split("one")],items)).toEqual([]);
  });
  it("preserves rich V2 template metadata while normalizing names",()=>{
   const workspace=normalizeWorkspace({projects:[],templates:[{id:"saved",name:"Cloak of Confusion",components:[{name:"A Blue Throne",itemId:101,required:2,value:12000}]}]},items);

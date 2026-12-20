@@ -111,6 +111,7 @@ pub struct SpawnTimerSnapshot {
     linger_seconds: i64,
     timers: Vec<SpawnTimer>,
     global_timers: Vec<GlobalSpawnTimer>,
+    quake_observations: Vec<super::quakes::QuakeObservation>,
     catalog: SpawnCatalogSummary,
 }
 
@@ -946,13 +947,7 @@ fn active_server(connection: &rusqlite::Connection) -> String {
         )
         .unwrap_or_default()
         .to_lowercase();
-    if path.contains("p1999pvp") {
-        "Red".to_owned()
-    } else if path.contains("project1999") {
-        "Blue".to_owned()
-    } else {
-        "Green".to_owned()
-    }
+    super::quakes::log_server(&path).to_owned()
 }
 
 fn derive_global_timers(
@@ -1548,6 +1543,7 @@ pub fn snapshot(database: &Database) -> Result<SpawnTimerSnapshot, String> {
         linger_seconds,
         timers,
         global_timers: global,
+        quake_observations: super::quakes::recent(&connection, &server)?,
         catalog: SpawnCatalogSummary {
             zone_count: catalog.zones.len(),
             override_count: catalog.override_count,

@@ -164,14 +164,16 @@ fn snapshot_selected(database: &Database, page: Option<&str>) -> Result<Value, S
         &connection,
         "SELECT 'manual:'||s.id,s.item_name,s.added_at,m.name,s.looter_name,s.payout_value_pp,
                 rv.value_pp,rv.value_basis,COALESCE(rv.sample_count,0),
-                (SELECT GROUP_CONCAT(member_name,char(31)) FROM manual_split_list_members x WHERE x.split_list_item_id=s.id)
+                (SELECT GROUP_CONCAT(member_name,char(31)) FROM manual_split_list_members x WHERE x.split_list_item_id=s.id),
+                COALESCE(s.item_id,ni.item_id)
          FROM manual_split_list_items s LEFT JOIN mobs m ON m.id=s.mob_id
          LEFT JOIN item_name_resolutions ni ON ni.item_name=s.item_name COLLATE NOCASE
          LEFT JOIN resolved_item_values rv ON rv.item_id=COALESCE(s.item_id,ni.item_id)
          UNION ALL
          SELECT 'loot:'||s.loot_drop_id,s.item_name,s.added_at,s.mob_name,s.looter_name,s.payout_value_pp,
                 rv.value_pp,rv.value_basis,COALESCE(rv.sample_count,0),
-                (SELECT GROUP_CONCAT(member_name,char(31)) FROM split_loot_members x WHERE x.split_loot_item_id=s.id)
+                (SELECT GROUP_CONCAT(member_name,char(31)) FROM split_loot_members x WHERE x.split_loot_item_id=s.id),
+                COALESCE(s.item_id,ni.item_id)
          FROM split_loot_items s
          LEFT JOIN item_name_resolutions ni ON ni.item_name=s.item_name COLLATE NOCASE
          LEFT JOIN resolved_item_values rv ON rv.item_id=COALESCE(s.item_id,ni.item_id)
@@ -181,7 +183,7 @@ fn snapshot_selected(database: &Database, page: Option<&str>) -> Result<Value, S
             "mobName": row.get::<_, Option<String>>(3)?, "looterName": row.get::<_, Option<String>>(4)?,
             "payoutValuePp":row.get::<_,Option<i64>>(5)?,"marketValuePp":row.get::<_,Option<i64>>(6)?,
             "marketValueBasis":row.get::<_,Option<String>>(7)?,"marketValueSamples":row.get::<_,i64>(8)?,
-            "attendees":names(row.get::<_,Option<String>>(9)?)
+            "attendees":names(row.get::<_,Option<String>>(9)?),"itemId":row.get::<_,Option<i64>>(10)?
         })),
     )?;
 
@@ -3782,6 +3784,37 @@ mod tests {
             17
         );
     }
+    #[test]
+    fn compound_snapshot_exposes_canonical_ids_for_both_held_split_sources() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::open(directory.path().join("loot.db")).unwrap();
+        database.migrate().unwrap();
+        let connection = database.connect().unwrap();
+        connection
+            .execute(
+                "INSERT INTO master_items(item_id,item_name,source) VALUES(101,'A Blue Throne','test')",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO manual_split_list_items(item_name,item_id) VALUES('Captured alias',101)",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO split_loot_items(loot_drop_id,item_name,item_id) VALUES(77,'A Blue Throne',101)",
+                [],
+            )
+            .unwrap();
+        drop(connection);
+        let value = page_snapshot(&database, "compounds").unwrap();
+        let splits = value["splits"].as_array().unwrap();
+        assert_eq!(splits.len(), 2);
+        assert!(splits.iter().all(|split| split["itemId"] == 101));
+    }
+
     #[test]
     fn compound_save_appends_an_idempotent_normalized_snapshot() {
         let directory = tempfile::tempdir().unwrap();

@@ -44,6 +44,8 @@ Schema 46 only fills missing `zone_name` values on the original bundled/wiki spa
 Schema 52 adds only a partial index over active damage encounters for the live parser's highest-frequency lookup. It does not alter combat rows or parser output. Older builds safely ignore the index, and it may be dropped without losing data if rollback profiling requires it.
 
 Schema 55 adds only supporting indexes for live spell attribution, recent encounter reads, and active DoT reads on large databases. It does not rewrite combat history or change parser output. Older builds safely ignore these indexes; rolling back the code leaves them as harmless query accelerators.
+
+Schema 58 adds server-scoped quake observations without modifying kill, zone, or combat records. The bot's shared document adds an optional last-quake dictionary. Older versions ignore this data; leave the new table and shared document in place when rolling back.
 ## CH replay compatibility
 
 CH encounter replay is additive and does not change the SQLite schema. Portable `.eqch.json` files live in the `ch-chain-replays` application-data directory. Rolling back the application leaves those files untouched; older builds ignore them. Copy that directory before removing or editing replay files manually.

@@ -5,6 +5,43 @@ use std::sync::OnceLock;
 
 use super::merchant::MerchantAction;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum QuakePhase {
+    Warning,
+    Start,
+}
+
+impl QuakePhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Warning => "warning",
+            Self::Start => "start",
+        }
+    }
+}
+
+fn quake_phase(body: &str) -> Option<QuakePhase> {
+    let body = body.trim_end_matches(['.', '!']);
+    if body.eq_ignore_ascii_case("The gods have awoken to unleash their wrath across Norrath") {
+        return Some(QuakePhase::Start);
+    }
+    [
+        "You feel you should get somewhere safe as soon as possible",
+        "You feel the need to get somewhere safe quickly",
+        "You feel the need to get somewhere safe, quickly",
+        "You feel the need to seek shelter",
+        concat!(
+            "An unsettling silence smothers the land. Not a complete silence, but somehow ",
+            "quieter for it, the way a thick blanket of snow muffles the noise of the world. ",
+            "The chill of it pierces your bones, and you know, danger approaches"
+        ),
+    ]
+    .iter()
+    .any(|warning| body.eq_ignore_ascii_case(warning))
+    .then_some(QuakePhase::Warning)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum GroupChangeKind {
@@ -129,6 +166,10 @@ pub enum LogEvent {
         happened_at: NaiveDateTime,
         mob_name: String,
         trigger_kind: String,
+    },
+    Quake {
+        happened_at: NaiveDateTime,
+        phase: QuakePhase,
     },
     GroupChange {
         happened_at: NaiveDateTime,
@@ -573,6 +614,9 @@ pub fn parse_envelope(line: &str) -> Option<(NaiveDateTime, &str)> {
 
 pub fn parse_log_event(line: &str, active_character: &str) -> Option<LogEvent> {
     let (happened_at, body) = parse_envelope(line)?;
+    if let Some(phase) = quake_phase(body) {
+        return Some(LogEvent::Quake { happened_at, phase });
+    }
     if let Some(coordinates) = body.strip_prefix("Your Location is ") {
         let values = coordinates
             .split(',')
@@ -1097,6 +1141,31 @@ mod tests {
                 ..
             }) if mob_name == "an angry goblin" && trigger_kind == "triumphEmote"
         ));
+    }
+
+    #[test]
+    fn recognizes_quake_broadcasts_but_not_chat_quotes() {
+        for (body, phase) in [
+            (
+                "You feel the need to get somewhere safe, quickly",
+                QuakePhase::Warning,
+            ),
+            ("You feel the need to seek shelter!", QuakePhase::Warning),
+            (
+                "The gods have awoken to unleash their wrath across Norrath.",
+                QuakePhase::Start,
+            ),
+        ] {
+            let line = format!("[Tue Nov 17 14:05:58 2026] {body}");
+            assert!(
+                matches!(parse_log_event(&line, "Tester"), Some(LogEvent::Quake { phase: found, .. }) if found == phase)
+            );
+            let chat = format!("[Tue Nov 17 14:05:58 2026] Someone tells the guild, '{body}'");
+            assert!(!matches!(
+                parse_log_event(&chat, "Tester"),
+                Some(LogEvent::Quake { .. })
+            ));
+        }
     }
 
     #[test]

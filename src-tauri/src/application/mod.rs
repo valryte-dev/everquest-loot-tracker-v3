@@ -15,6 +15,7 @@ mod model_pack;
 mod portrait_studio;
 mod proc_coach;
 mod proc_evidence;
+mod quakes;
 mod quest_catalog;
 mod replay_library;
 mod runtime;

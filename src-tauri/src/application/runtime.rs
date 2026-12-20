@@ -3,7 +3,7 @@ use crate::{
         combat_metrics::{insert_or_get_damage_encounter, record_combat_attempt_start},
         data,
         dot_tracking::DotTracker,
-        eq_time, services,
+        eq_time, quakes, services,
         system_tasks::TaskRegistry,
     },
     domain::log_events::{parse_log_event, ChatChannel, GroupChangeKind, LogEvent},
@@ -663,7 +663,7 @@ impl LiveChangeSet {
                 self.experience = true;
                 self.spawn_timers = true;
             }
-            LogEvent::SpawnTimerTrigger { .. } => self.spawn_timers = true,
+            LogEvent::SpawnTimerTrigger { .. } | LogEvent::Quake { .. } => self.spawn_timers = true,
             LogEvent::GroupChange { .. } | LogEvent::GroupCleared { .. } => {
                 self.experience = true;
                 self.shell = true;
@@ -2741,6 +2741,9 @@ fn record_activity_event(
                 ],
             )
             .map_err(|error| error.to_string()),
+        LogEvent::Quake { happened_at, phase } => {
+            quakes::record(connection, source, *phase, *happened_at)
+        }
         LogEvent::SpawnTimerTrigger {
             happened_at,
             mob_name,
@@ -3515,6 +3518,7 @@ fn apply_event(
         }
         LogEvent::ItemGlow { .. }
         | LogEvent::SpawnTimerTrigger { .. }
+        | LogEvent::Quake { .. }
         | LogEvent::SpellCastStarted { .. }
         | LogEvent::SpellInterrupted { .. }
         | LogEvent::SpellResisted { .. } => {}

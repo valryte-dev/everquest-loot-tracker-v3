@@ -59,6 +59,7 @@ The tracker selects the first available port from `8765` through `8795`. The bot
 - `!timers`, `!spawns`, and `!list` show active zone/window timers.
 - `!timer <mob name>` displays one matching active timer and its evidence.
 - `!globals` shows server-wide recurring timers.
+- `!quake` shows the last confirmed quake start for each known server; `!quake Green` filters to one server. The desktop shares the latest confirmed start per server through the existing outbox. Warning messages remain local, and older reports cannot replace a newer start.
 - `!windows`, `!inwindow`, or `!window` show every tracked mob currently inside its spawn window.
 - `!upcoming [hours]` shows windows opening in the requested range; it defaults to 24 hours and accepts 1 through 168.
 - `!window <hours>` is the compact equivalent of `!upcoming <hours>`.

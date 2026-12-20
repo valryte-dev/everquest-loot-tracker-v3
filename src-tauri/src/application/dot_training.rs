@@ -679,6 +679,7 @@ fn event_kind(event: &LogEvent) -> &'static str {
         LogEvent::IncomingDamage { .. } => "incomingDamage",
         LogEvent::MobSlain { .. } => "mobSlain",
         LogEvent::SpawnTimerTrigger { .. } => "spawnTimerTrigger",
+        LogEvent::Quake { .. } => "quake",
         LogEvent::GroupChange { .. } => "groupChange",
         LogEvent::GroupCleared { .. } => "groupCleared",
         LogEvent::ItemGlow { .. } => "itemGlow",

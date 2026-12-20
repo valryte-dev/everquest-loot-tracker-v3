@@ -52,6 +52,8 @@ UNION ALL
 SELECT v.item_name,MIN(m.item_id)
 FROM item_market_values v JOIN master_items m ON m.item_id=v.source_item_id
 WHERE v.server='Green' COLLATE NOCASE
+ -- The market feed reused the Red Throne's identifier for this epic coin.
+ AND NOT (v.item_name='Worn Dark Metal Coin' COLLATE NOCASE AND m.item_name='A Red Throne' COLLATE NOCASE)
  AND NOT EXISTS(SELECT 1 FROM master_items exact WHERE exact.item_name=v.item_name COLLATE NOCASE)
 GROUP BY v.item_name COLLATE NOCASE;
 CREATE INDEX IF NOT EXISTS idx_item_name_resolutions_item ON item_name_resolutions(item_id);
