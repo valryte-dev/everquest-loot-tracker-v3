@@ -280,6 +280,7 @@ fn run_raid_live_burst() {
     const BURST: usize = 100_000;
     const RATE: usize = 20_000;
     const APPEND: usize = 1000;
+    let weapon_lookup_index = std::env::var("ELT_BENCH_WEAPON_LOOKUP_INDEX").as_deref() == Ok("1");
     let mut runs = Vec::new();
     for chart_reads in [false, true] {
         let dir = tempfile::tempdir().unwrap();
@@ -291,6 +292,11 @@ fn run_raid_live_burst() {
             [],
         )
         .unwrap();
+        if weapon_lookup_index {
+            // Experimental read index on the newly-created disposable DB only.
+            db.execute_batch("CREATE INDEX idx_raid_weapon_lookup ON damage_events(encounter_id,weapon_loadout_id) WHERE weapon_loadout_id IS NOT NULL;").unwrap();
+        }
+        db.execute_batch("INSERT INTO character_weapon_loadouts(character_name,captured_at,primary_weapon_name,secondary_weapon_name,source_file) VALUES('Tester','2026-09-06 10:00:00','Fixture sword','Fixture shield','fixture');").unwrap();
         drop(db);
         let log = dir.path().join("eqlog_Tester_P1999Green.txt");
         let mut tracker = fixture_tracker(dir.path());
@@ -424,7 +430,35 @@ fn run_raid_live_burst() {
                 .get((values.len() * 95 / 100).min(values.len().saturating_sub(1)))
                 .copied()
         };
-        let run = json!({"chartReads":chart_reads,"generationWriter":crate::application::log_source_identity::generation_writer_enabled(),"fighters":FIGHTERS,"prefillEvents":PREFILL,"burstEvents":BURST,"offeredLinesPerSecond":RATE,"drainSeconds":elapsed.as_secs_f64(),"wallLinesPerSecond":BURST as f64/elapsed.as_secs_f64(),"peakBacklogBytes":peak_backlog,"maxBatchMs":max_batch_ms,"chartSamples":chart_times.len(),"meterP95Ms":p95(0),"momentumP95Ms":p95(1),"globalP95Ms":p95(2),"finalBacklogBytes":0,"totalDamage":expected*50});
+        let mut shell_read_ms = Vec::new();
+        let mut full_read_ms = Vec::new();
+        if chart_reads {
+            for index in 0..6 {
+                // Alternate order on the same committed database, separate
+                // from the ingestion drain measurement above.
+                for full in if index % 2 == 0 {
+                    [true, false]
+                } else {
+                    [false, true]
+                } {
+                    let t = Instant::now();
+                    let snapshot =
+                        crate::application::data::global_combat_snapshot_mode(&database, full)
+                            .unwrap();
+                    let duration_ms = t.elapsed().as_secs_f64() * 1000.0;
+                    if full {
+                        full_read_ms.push(duration_ms);
+                    } else {
+                        shell_read_ms.push(duration_ms);
+                    }
+                    let row = &snapshot["damageEncounters"][0];
+                    assert_eq!(row["totalDamage"], json!(expected * 50));
+                    assert_eq!(row["players"].as_array().unwrap().len(), FIGHTERS);
+                    assert_eq!(row["weapons"], json!(["Fixture shield", "Fixture sword"]));
+                }
+            }
+        }
+        let run = json!({"chartReads":chart_reads,"weaponLookupIndex":weapon_lookup_index,"generationWriter":crate::application::log_source_identity::generation_writer_enabled(),"fighters":FIGHTERS,"prefillEvents":PREFILL,"burstEvents":BURST,"offeredLinesPerSecond":RATE,"drainSeconds":elapsed.as_secs_f64(),"wallLinesPerSecond":BURST as f64/elapsed.as_secs_f64(),"peakBacklogBytes":peak_backlog,"maxBatchMs":max_batch_ms,"chartSamples":chart_times.len(),"meterP95Ms":p95(0),"momentumP95Ms":p95(1),"globalP95Ms":p95(2),"shellReadMs":shell_read_ms,"fullReadMs":full_read_ms,"finalBacklogBytes":0,"totalDamage":expected*50});
         println!("RAID_LIVE_BURST_PROGRESS {run}");
         runs.push(run);
     }
@@ -847,7 +881,15 @@ fn canonical_live_writer_recovers_replacement_alias_and_restart() {
         let mut tracker = fixture_tracker(dir.path());
         let mut offsets = HashMap::from([(log.clone(), 0)]);
         let mut mobs = HashMap::new();
-        process_log_internal(&database, &log, &mut offsets, &mut mobs, Some(&mut tracker)).unwrap();
+        // A busy workstation can exhaust the transaction time budget even
+        // for one short fight. Drain bounded batches, but keep the exact
+        // cursor and event oracles below.
+        while offsets[&log] < first.len() as u64 {
+            let before = offsets[&log];
+            process_log_internal(&database, &log, &mut offsets, &mut mobs, Some(&mut tracker))
+                .unwrap();
+            assert!(offsets[&log] > before);
+        }
         assert_eq!(offsets[&log], first.len() as u64);
         let db = database.connect().unwrap();
         assert_eq!(scalar(&db, "SELECT SUM(damage) FROM damage_events"), 375);
@@ -868,7 +910,12 @@ fn canonical_live_writer_recovers_replacement_alias_and_restart() {
             .unwrap()
             + 1;
         fs::write(&log, &second.as_bytes()[..split]).unwrap();
-        process_log_internal(&database, &log, &mut offsets, &mut mobs, Some(&mut tracker)).unwrap();
+        while offsets[&log] < split as u64 {
+            let before = offsets[&log];
+            process_log_internal(&database, &log, &mut offsets, &mut mobs, Some(&mut tracker))
+                .unwrap();
+            assert!(offsets[&log] > before);
+        }
         assert_eq!(offsets[&log], split as u64);
         // Resume the new namespace from an actual SQLite online backup, not
         // merely from the same open file. Keep the original fixture untouched.
@@ -910,7 +957,12 @@ fn canonical_live_writer_recovers_replacement_alias_and_restart() {
         );
         db.execute_batch("DROP TRIGGER canonical_cursor_failure;")
             .unwrap();
-        process_log_internal(&database, &log, &mut offsets, &mut mobs, Some(&mut tracker)).unwrap();
+        while offsets[&log] < second.len() as u64 {
+            let before = offsets[&log];
+            process_log_internal(&database, &log, &mut offsets, &mut mobs, Some(&mut tracker))
+                .unwrap();
+            assert!(offsets[&log] > before);
+        }
         assert_eq!(offsets[&log], second.len() as u64);
         // Reading the original generation at its rotated alias must not
         // reinsert events or inherit the current file's attribution state.
@@ -1296,7 +1348,9 @@ fn mixed_live_ingestion_baseline() {
 }
 
 fn run_mixed_live_ingestion_baseline() {
-    let rounds = setting("ELT_BENCH_ROUNDS", 300, 1, 100_000);
+    // 142,858 rounds are required for the ten-minute 5,000-lines/sec gate.
+    // Keep the opt-in fixture bounded even when environment input is invalid.
+    let rounds = setting("ELT_BENCH_ROUNDS", 300, 1, 150_000);
     let batch_rounds = setting("ELT_BENCH_BATCH_ROUNDS", 10, 1, 1000);
     let offered_rate = setting("ELT_BENCH_RATE", 0, 0, 20_000);
     let overlap = std::env::var("ELT_BENCH_OVERLAP").as_deref() == Ok("1");

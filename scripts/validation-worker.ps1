@@ -20,6 +20,9 @@ $current = Get-Process -Id $PID
 $current.PriorityClass = "Normal"
 
 $env:CARGO_BUILD_JOBS = [string]$Jobs
+# Cargo's --jobs controls compilation, not the Rust test harness. Without
+# this independent cap the harness can start one test per logical core.
+$env:RUST_TEST_THREADS = [string]$Jobs
 $env:RAYON_NUM_THREADS = [string]$Jobs
 $env:GOMAXPROCS = [string]$Jobs
 $env:CARGO_TARGET_DIR = if ($TargetDir) {

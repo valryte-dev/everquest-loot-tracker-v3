@@ -28,6 +28,7 @@ The architecture work was delivered as additive, independently tagged checkpoint
 | `pre-generation-writer-compatibility-2026-12-20` | Schema-63 proposed immutable keys and evidence resolver; no generation-aware production writes (`88b2f00`). |
 | `pre-canonical-history-reader-2026-12-20` | Verified fixture-only canonical live transaction before historical reader changes (`0b89d3c`). |
 | `pre-raid-chart-read-optimization-2026-12-20` | Schema-64 single-generation-cursor and copied fixture recovery checkpoint before live raid read-model work (`a0ea971`). |
+| `raid-chart-performance-verified-2026-12-20` | Verified schema-65 baseline before the compact shell combat request and metadata-only source coverage report (`9e319c6`). |
 
 ## High-throughput ingestion branch checkpoints (2026-12-20)
 

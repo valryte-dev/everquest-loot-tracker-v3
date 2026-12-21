@@ -44,6 +44,7 @@ This document is the repository's architecture gate. It applies to all new featu
 - Expensive backfills and maintenance operations must be resumable and expose progress through system tasks.
 - Performance-sensitive changes must include a regression test or recorded before/after measurement appropriate to the risk.
 - Live combat visualizations are part of the ingestion performance acceptance gate. Measure chart/status reads concurrently with a production-parser burst and a raid-sized encounter (at least 200 fighters); verify exact damage, DPS and source totals as well as backlog, query latency and UI responsiveness. Keep all fighter rows and detailed history available, but bound live chart point counts, seek indexed recent ranges, coalesce refreshes, and avoid animating or repainting every fighter on every log line. A parser-only throughput test is not sufficient to approve a live combat performance change.
+- The always-visible compact fight strip must use the shell combat projection; do not request rolling DPS, active spell activity, or CH-chain detail unless a full combat surface is visible. Full combat windows share a coalesced snapshot, and a compact response must never replace detailed fight data on navigation.
 
 ## 6. UI consistency and accessibility
 

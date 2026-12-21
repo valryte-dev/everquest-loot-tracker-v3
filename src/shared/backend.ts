@@ -67,7 +67,7 @@ export const getDatabaseStats=()=>desktop()?invoke<DatabaseStats>("database_stat
 export const getCombatCleanupPreview=(keepDays:number)=>desktop()?invoke<DatabaseCleanupPreview>("database_cleanup_preview",{keepDays}):Promise.reject(new Error("Cleanup previews are available in the desktop app."));export const getRevision=()=>desktop()?invoke<number>("app_revision"):Promise.resolve(0);
 export const getFightPurgePreview=(keepDays:number)=>desktop()?invoke<FightPurgePreview>("database_fight_purge_preview",{keepDays}):Promise.reject(new Error("Fight purge previews are available in the desktop app."));
 export const getProtectedFights=()=>desktop()?invoke<ProtectedFight[]>("database_protected_fights"):Promise.resolve([]);
-export const getGlobalStatus=():Promise<GlobalStatusSnapshot>=>desktop()?invoke<GlobalStatusSnapshot>("global_status_snapshot"):Promise.resolve({tasks:[],damageEncounters:[]});
+export const getGlobalStatus=(fullCombat=true):Promise<GlobalStatusSnapshot>=>desktop()?invoke<GlobalStatusSnapshot>("global_status_snapshot",{fullCombat}):Promise.resolve({tasks:[],damageEncounters:[]});
 export const getDeathReportDetails=(id:number)=>desktop()?invoke<DeathReportDetail>("death_report_details",{id}):Promise.reject(new Error("Death reports are available in the desktop app."));
 export const getDamageEncounterDetails=(id:number)=>desktop()?invoke<DamageEncounterDetail>("damage_encounter_details",{id}):Promise.reject(new Error("Damage encounters are available in the desktop app."));
 export const getDamageEncounterTelemetry=(id:number)=>desktop()?invoke<DamageEncounterDetail["events"]>("damage_encounter_telemetry",{id}):Promise.resolve([]);

@@ -64,7 +64,12 @@ use crate::infrastructure::{
     spell_catalog::{SpellCatalog, SpellCatalogStatus, SpellInfo},
 };
 
-type GlobalCombatCache = Arc<Mutex<Option<(u64, Instant, Value)>>>;
+#[derive(Default)]
+struct GlobalCombatCacheState {
+    entry: Option<(u64, Instant, bool, Value)>,
+    last_full_request: Option<Instant>,
+}
+type GlobalCombatCache = Arc<Mutex<GlobalCombatCacheState>>;
 
 pub struct AppState {
     database: Database,
@@ -106,7 +111,7 @@ impl AppState {
             spell_catalog,
             revision: Arc::new(AtomicU64::new(1)),
             tasks: system_tasks::TaskRegistry::default(),
-            global_combat_cache: Arc::new(Mutex::new(None)),
+            global_combat_cache: Arc::new(Mutex::new(GlobalCombatCacheState::default())),
         })
     }
 
@@ -707,11 +712,15 @@ pub fn app_revision(state: tauri::State<'_, AppState>) -> u64 {
 }
 
 #[tauri::command]
-pub async fn global_status_snapshot(state: tauri::State<'_, AppState>) -> Result<Value, String> {
+pub async fn global_status_snapshot(
+    state: tauri::State<'_, AppState>,
+    full_combat: Option<bool>,
+) -> Result<Value, String> {
     let database = state.database.clone();
     let revision = Arc::clone(&state.revision);
     let cache = Arc::clone(&state.global_combat_cache);
     let tasks = state.tasks.clone();
+    let full_combat = full_combat.unwrap_or(true);
     // Multiple windows share this cache, but neither SQLite reads nor the
     // cache lock should block the Tauri UI/IPC thread during combat bursts.
     tauri::async_runtime::spawn_blocking(move || {
@@ -719,18 +728,28 @@ pub async fn global_status_snapshot(state: tauri::State<'_, AppState>) -> Result
         let mut cache = cache
             .lock()
             .map_err(|_| "Global combat status cache is unavailable".to_owned())?;
-        let mut status = match cache.as_ref() {
-            Some((cached_revision, captured_at, cached))
-                if captured_at.elapsed() < Duration::from_millis(750)
-                    || (*cached_revision == revision
-                        && (captured_at.elapsed() < Duration::from_secs(1)
-                            || !live_dps_needs_decay(cached))) =>
+        if full_combat {
+            cache.last_full_request = Some(Instant::now());
+        }
+        // A visible popout and a non-combat main page must share one refresh,
+        // rather than replacing each other's cache with alternating payloads.
+        let load_full = full_combat
+            || cache
+                .last_full_request
+                .is_some_and(|last| last.elapsed() < Duration::from_secs(2));
+        let mut status = match cache.entry.as_ref() {
+            Some((cached_revision, captured_at, cached_full, cached))
+                if (!load_full || *cached_full)
+                    && (captured_at.elapsed() < Duration::from_millis(750)
+                        || (*cached_revision == revision
+                            && (captured_at.elapsed() < Duration::from_secs(1)
+                                || !live_dps_needs_decay(cached)))) =>
             {
                 cached.clone()
             }
             _ => {
-                let fresh = data::global_combat_snapshot(&database)?;
-                *cache = Some((revision, Instant::now(), fresh.clone()));
+                let fresh = data::global_combat_snapshot_mode(&database, load_full)?;
+                cache.entry = Some((revision, Instant::now(), load_full, fresh.clone()));
                 fresh
             }
         };

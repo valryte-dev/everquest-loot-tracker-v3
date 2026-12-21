@@ -31,7 +31,7 @@ The worker applies all controls before it creates compiler or test children:
 - hidden, non-interactive child process;
 - normal Windows priority inherited by child processes;
 - no processor-affinity restriction;
-- Cargo, Rayon, Go/esbuild, and Vitest limited to two workers or threads;
+- Cargo compilation, the Rust test harness, Rayon, Go/esbuild, and Vitest limited to two workers or threads;
 - steps run sequentially rather than competing with each other;
 - a reusable, ignored `target-background-validation` directory prevents repeated full Rust dependency builds;
 - output and completion state are written beneath the system temporary directory.

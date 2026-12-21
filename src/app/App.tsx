@@ -109,7 +109,8 @@ export function App(){
    running=true;
    try{while(queued&&!stopped){
     queued=false;
-    const value=await getGlobalStatus();
+    const fullCombat=pageRef.current==="damage";
+    const value=await getGlobalStatus(fullCombat);
     if(stopped)return;
     const statusSignature=JSON.stringify(value);
     if(statusSignature!==lastStatus){lastStatus=statusSignature;setGlobalStatus(value)}
@@ -119,7 +120,7 @@ export function App(){
     const membersChanged=incomingMembers.length!==current.members.length||incomingMembers.some((member,index)=>{const existing=current.members[index];return !existing||existing.id!==member.id||existing.name!==member.name||existing.active!==member.active});
     const characterChanged=Boolean(value.activeCharacter)&&value.activeCharacter!==current.settings.active_character;
     if(membersChanged||characterChanged)next={...next,members:incomingMembers,settings:characterChanged?{...next.settings,active_character:value.activeCharacter||next.settings.active_character}:next.settings};
-    if(pageRef.current==="damage"){
+    if(fullCombat&&pageRef.current==="damage"){
      const encountersChanged=damageEncounterSnapshotChanged(current.damageEncounters,value.damageEncounters);
      const callsChanged=hasNewRecentRows(current.clericHealCalls,value.clericHealCalls);
      const slowsChanged=hasNewRecentRows(current.guildSlowCalls,value.guildSlowCalls);

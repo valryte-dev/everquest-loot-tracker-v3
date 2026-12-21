@@ -155,6 +155,62 @@ struct Generation {
 
 pub(super) const EVENT_KEY_PREFIX: &str = "log-source://";
 
+/// Metadata-only pre-cutover audit. This intentionally does not declare a
+/// database ready for activation: equal offsets do not prove ownership of
+/// legacy bytes, and a file may have changed since its last observation.
+/// It is called on demand, not during log ingestion or startup.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct CoverageAudit {
+    pub legacy_cursors: u64,
+    pub matching_cursors: u64,
+    pub unverified_bootstraps: u64,
+    pub ambiguous_paths: u64,
+    pub mismatched_generations: u64,
+    pub incomplete_generations: u64,
+    pub opaque_namespaces: u64,
+}
+
+pub(super) fn audit_coverage(connection: &Connection) -> Result<CoverageAudit, String> {
+    connection.query_row(
+        "WITH legacy(source_file,scanner,byte_offset) AS (
+            SELECT source_file,'live',byte_offset FROM live_log_cursors WHERE byte_offset>0
+            UNION ALL SELECT source_file,'history',byte_offset FROM log_history_cursors WHERE byte_offset>0
+            UNION ALL SELECT source_file,'experience',byte_offset FROM experience_backfill_cursors WHERE byte_offset>0
+            UNION ALL SELECT source_file,'deaths',byte_offset FROM death_report_scan_cursors WHERE byte_offset>0
+            UNION ALL SELECT source_file,'damage',byte_offset FROM damage_scan_cursors WHERE byte_offset>0
+         ), shadow(source_id,scanner,byte_offset,bootstrap_offset) AS (
+            SELECT g.id,'live',g.live_offset,g.bootstrap_offset FROM log_sources g
+            JOIN log_source_scan_state s ON s.source_id=g.id WHERE s.live_initialized=1
+            UNION ALL SELECT source_id,scanner,byte_offset,bootstrap_offset FROM log_source_scanner_cursors
+         ), coverage AS (
+            SELECT l.source_file,l.scanner,s.byte_offset=l.byte_offset AS matches,s.bootstrap_offset
+            FROM legacy l LEFT JOIN log_source_event_keys k ON k.event_key=l.source_file
+            LEFT JOIN shadow s ON s.source_id=k.source_id AND s.scanner=l.scanner
+            AND EXISTS(SELECT 1 FROM log_source_aliases a WHERE a.source_id=k.source_id AND a.path=l.source_file)
+         ) SELECT COUNT(*),COALESCE(SUM(matches),0),COALESCE(SUM(matches AND bootstrap_offset>0),0),
+            (SELECT COUNT(*) FROM (SELECT path FROM log_source_aliases GROUP BY path HAVING COUNT(*)>1)),
+            (SELECT COUNT(*) FROM log_sources g WHERE g.mismatch_count>0
+                  OR EXISTS(SELECT 1 FROM log_source_event_keys k WHERE k.source_id=g.id AND k.key_mismatch_count>0)
+                  OR EXISTS(SELECT 1 FROM log_source_scanner_cursors c WHERE c.source_id=g.id AND c.mismatch_count>0)),
+            (SELECT COUNT(*) FROM log_sources g LEFT JOIN log_source_event_keys k ON k.source_id=g.id
+                  LEFT JOIN log_source_scan_state s ON s.source_id=g.id
+                  WHERE k.source_id IS NULL OR s.source_id IS NULL
+                  OR NOT EXISTS(SELECT 1 FROM log_source_aliases a WHERE a.source_id=g.id)),
+            (SELECT COUNT(*) FROM log_source_event_keys WHERE event_key LIKE 'log-source://%')
+         FROM coverage",
+        [],
+        |row| Ok(CoverageAudit {
+            legacy_cursors: row.get(0)?,
+            matching_cursors: row.get(1)?,
+            unverified_bootstraps: row.get(2)?,
+            ambiguous_paths: row.get(3)?,
+            mismatched_generations: row.get(4)?,
+            incomplete_generations: row.get(5)?,
+            opaque_namespaces: row.get(6)?,
+        }),
+    ).map_err(|error| error.to_string())
+}
+
 fn allocate_event_key(
     connection: &Connection,
     id: i64,
@@ -670,6 +726,54 @@ mod tests {
     use super::*;
     use crate::infrastructure::database::Database;
     use std::{fs, io::Write};
+
+    #[test]
+    fn coverage_audit_distinguishes_missing_bootstrapped_and_ambiguous_sources() {
+        let directory = tempfile::tempdir().unwrap();
+        let db = Database::open(directory.path().join("test.db")).unwrap();
+        db.migrate().unwrap();
+        let mut connection = db.connect().unwrap();
+        assert_eq!(audit_coverage(&connection).unwrap().legacy_cursors, 0);
+        let path = directory.path().join("active.log");
+        let archived = directory.path().join("archived.log");
+        fs::write(&path, b"original\n").unwrap();
+        let key = path.display().to_string();
+        connection
+            .execute(
+                "INSERT INTO live_log_cursors(source_file,byte_offset,file_size) VALUES(?,9,9)",
+                [&key],
+            )
+            .unwrap();
+        connection.execute("INSERT INTO log_history_cursors(source_file,character_name,byte_offset,file_size) VALUES(?,'Tester',9,9)", [&key]).unwrap();
+        let missing = audit_coverage(&connection).unwrap();
+        assert_eq!(missing.legacy_cursors, 2);
+        assert_eq!(missing.matching_cursors, 0);
+        let mut file = File::open(&path).unwrap();
+        let tx = connection.transaction().unwrap();
+        let live = observe(&tx, &mut file, &key, "Tester", 9, 9).unwrap();
+        let scan = observe_scan(&tx, &mut file, &key, "Tester", 9, Scanner::History, 9).unwrap();
+        assert_eq!(live.id, scan.id);
+        tx.commit().unwrap();
+        let bootstrapped = audit_coverage(&connection).unwrap();
+        assert_eq!(bootstrapped.matching_cursors, 2);
+        assert_eq!(bootstrapped.unverified_bootstraps, 2);
+        assert_eq!(bootstrapped.ambiguous_paths, 0);
+        drop(file);
+        fs::rename(&path, &archived).unwrap();
+        fs::write(&path, b"new log!\n").unwrap();
+        let mut file = File::open(&path).unwrap();
+        let tx = connection.transaction().unwrap();
+        let replacement = observe(&tx, &mut file, &key, "Tester", 9, 9).unwrap();
+        assert_ne!(replacement.id, live.id);
+        tx.commit().unwrap();
+        let ambiguous = audit_coverage(&connection).unwrap();
+        assert_eq!(ambiguous.ambiguous_paths, 1);
+        assert_eq!(ambiguous.mismatched_generations, 1);
+        assert_eq!(ambiguous.opaque_namespaces, 1);
+        assert_eq!(ambiguous.incomplete_generations, 0);
+        // The audit must not mutate any counters or advance either cursor.
+        assert_eq!(audit_coverage(&connection).unwrap(), ambiguous);
+    }
 
     #[test]
     fn history_first_fingerprint_recognizes_alias_and_rewind_does_not_change_generation() {

@@ -378,12 +378,12 @@ pub fn load_activity_for_encounters(
             .collect::<Vec<_>>()
             .join(",");
         let sql = format!(
-            "SELECT id,encounter_id,spell_name,target_name,caster_name,source_kind,source_name,happened_at
-             FROM (
-                SELECT id,encounter_id,spell_name,target_name,caster_name,source_kind,source_name,happened_at,
-                       ROW_NUMBER() OVER(PARTITION BY encounter_id ORDER BY happened_at DESC,id DESC) AS position
-                FROM combat_spell_activity WHERE encounter_id IN ({placeholders})
-             ) WHERE position<=24 ORDER BY encounter_id,happened_at DESC,id DESC"
+            "SELECT a.id,a.encounter_id,a.spell_name,a.target_name,a.caster_name,a.source_kind,a.source_name,a.happened_at
+             FROM damage_encounters e CROSS JOIN combat_spell_activity a
+             WHERE e.id IN ({placeholders}) AND a.id IN (
+                SELECT id FROM combat_spell_activity INDEXED BY idx_combat_spell_activity_encounter
+                WHERE encounter_id=e.id ORDER BY happened_at DESC,id DESC LIMIT 24
+             ) ORDER BY a.encounter_id,a.happened_at DESC,a.id DESC"
         );
         let mut statement = connection
             .prepare(&sql)
@@ -1078,6 +1078,23 @@ mod tests {
         assert_eq!(row.caster_name, "Judoku");
         assert_eq!(row.source_kind, "item_click");
         assert_eq!(row.source_name.as_deref(), Some("Great Spear of Dawn"));
+        connection.execute(
+            "WITH RECURSIVE numbers(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM numbers WHERE n<100)
+             INSERT INTO combat_spell_activity(encounter_id,spell_name,target_name,caster_name,source_kind,happened_at,source_file,landing_source_offset)
+             SELECT ?,'Dawncall','Target','Judoku','proc','2026-09-06 10:00:03','test',100+n FROM numbers",
+            [encounter_id],
+        ).unwrap();
+        let activity =
+            load_activity_for_encounters(&connection, &[encounter_id, encounter_id + 1]).unwrap();
+        let expected = connection.prepare("SELECT id FROM combat_spell_activity WHERE encounter_id=? ORDER BY happened_at DESC,id DESC LIMIT 24").unwrap().query_map([encounter_id], |row| row.get::<_, i64>(0)).unwrap().collect::<Result<Vec<_>,_>>().unwrap();
+        assert_eq!(
+            activity[&encounter_id]
+                .iter()
+                .map(|row| row.id)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(activity.len(), 1);
     }
     #[test]
     fn correcting_a_pet_target_merges_existing_mob_fight_without_losing_metrics() {
