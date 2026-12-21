@@ -48,6 +48,78 @@ const FIGHT: &[(i64, &str)] = &[
     (13, "This is an ordinary unrecognized message."),
 ];
 const LINES_PER_FIGHT: usize = FIGHT.len() + 1;
+const ENDURANCE_ROUNDS: usize = 4_114_286;
+const ENDURANCE_DISK_RESERVE: u64 = 10 * 1024 * 1024 * 1024;
+
+fn endurance_required_bytes(lines: usize) -> u64 {
+    // Measured schema-65 database + raw input was about 554 bytes/line.
+    // Budget 10% growth plus a fixed free-space reserve for the host.
+    (lines as u64).saturating_mul(555).saturating_mul(11) / 10 + ENDURANCE_DISK_RESERVE
+}
+
+#[cfg(windows)]
+fn fixture_available_disk_bytes(path: &std::path::Path) -> std::io::Result<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut available = 0_u64;
+    // SAFETY: the directory is a NUL-terminated UTF-16 string; the output
+    // points to initialized caller-owned storage. The other outputs are optional.
+    if unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut available,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    } == 0
+    {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(available)
+    }
+}
+
+#[cfg(not(windows))]
+fn fixture_available_disk_bytes(_path: &std::path::Path) -> std::io::Result<u64> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "the guarded overnight fixture currently requires Windows",
+    ))
+}
+
+fn mixed_fixture_directory(endurance: bool, lines: usize) -> tempfile::TempDir {
+    if !endurance {
+        return tempfile::tempdir().unwrap();
+    }
+    let requested = std::env::var_os("ELT_BENCH_TEMP_DIR")
+        .expect("choose ELT_BENCH_TEMP_DIR for the overnight fixture");
+    let path = fs::canonicalize(requested).expect("endurance fixture folder must already exist");
+    assert!(path.is_dir());
+    let available =
+        fixture_available_disk_bytes(&path).expect("cannot verify endurance disk capacity");
+    let required = endurance_required_bytes(lines);
+    assert!(
+        available >= required,
+        "endurance fixture requires {required} free bytes including reserve; available {available}"
+    );
+    let directory = tempfile::Builder::new()
+        .prefix("elt-endurance-")
+        .tempdir_in(path)
+        .unwrap();
+    println!(
+        "ENDURANCE_FIXTURE_DIRECTORY {} required_bytes={required} free_bytes={available}",
+        directory.path().display()
+    );
+    directory
+}
+
+#[test]
+fn endurance_disk_budget_includes_observed_storage_growth_and_host_reserve() {
+    assert_eq!(ENDURANCE_ROUNDS * LINES_PER_FIGHT, 86_400_006);
+    let required = endurance_required_bytes(ENDURANCE_ROUNDS * LINES_PER_FIGHT);
+    assert!(required > 63_000_000_000 && required < 65_000_000_000);
+}
 
 fn fixture(first: usize, rounds: usize, overlap: bool) -> String {
     let base = NaiveDateTime::parse_from_str("2026-09-05 10:00:00", "%Y-%m-%d %H:%M:%S").unwrap();
@@ -168,10 +240,15 @@ fn suppression_range_lookup_benchmark() {
             .collect::<Result<Vec<_>, _>>()
             .unwrap()
     };
-    let old = super::SUPPRESSED_COMBAT_RANGES_SQL;
-    let old_plan = plan(old);
-    let expected = query(old, 1420000);
-    let retained_history = query(old, 999950);
+    // Reconstruct the schema-66 plan on this disposable fixture.
+    db.execute_batch("DROP INDEX idx_protected_damage_ranges_source_end; DROP INDEX idx_purged_damage_ranges_source_end;").unwrap();
+    let new = super::SUPPRESSED_COMBAT_RANGES_SQL;
+    let old = new
+        .replace(" INDEXED BY idx_purged_damage_ranges_source_end", "")
+        .replace(" INDEXED BY idx_protected_damage_ranges_source_end", "");
+    let old_plan = plan(&old);
+    let expected = query(&old, 1420000);
+    let retained_history = query(&old, 999950);
     assert_eq!(expected, vec![(1420000, 1420005), (1420011, 1420019)]);
     let samples = |sql: &str| {
         (0..20)
@@ -182,26 +259,71 @@ fn suppression_range_lookup_benchmark() {
             })
             .collect::<Vec<_>>()
     };
-    let old_ms = samples(old);
-    // Test the candidate indexes only on this disposable database. Ordinary
-    // unprotected encounters never produce an entry in the partial index.
-    db.execute_batch("CREATE INDEX idx_bench_protected_ranges ON damage_encounters(source_file,last_source_offset,first_source_offset) WHERE is_protected=1;
-        CREATE INDEX idx_bench_purged_range_end ON purged_damage_encounter_ranges(source_file,last_source_offset,first_source_offset);").unwrap();
-    let new = old
-        .replace(
-            "FROM purged_damage_encounter_ranges",
-            "FROM purged_damage_encounter_ranges INDEXED BY idx_bench_purged_range_end",
-        )
-        .replace(
-            "FROM damage_encounters",
-            "FROM damage_encounters INDEXED BY idx_bench_protected_ranges",
-        );
-    let new_plan = plan(&new);
-    let new_ms = samples(&new);
-    assert_eq!(query(&new, 999950), retained_history);
+    let old_ms = samples(&old);
+    // Reapply exactly the production migration, preserving all ranges.
+    db.execute_batch(include_str!(
+        "../migrations/067_combat_suppression_range_lookup.sql"
+    ))
+    .unwrap();
+    let new_plan = plan(new);
+    let new_ms = samples(new);
+    assert_eq!(query(new, 999950), retained_history);
     println!(
         "SUPPRESSION_RANGE_BENCHMARK_JSON {}",
         json!({"encounters":142858,"purgedRanges":100001,"matchedRanges":expected,"oldPlan":old_plan,"newPlan":new_plan,"oldMs":old_ms,"newMs":new_ms})
+    );
+}
+
+#[test]
+fn suppression_range_migration_preserves_protection_and_uses_bounded_indexes() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = open_fixture_database(&directory.path().join("loot.db"), false);
+    let db = database.connect().unwrap();
+    db.execute_batch("INSERT INTO damage_encounters(character_name,mob_name,started_at,last_damage_at,outcome,source_file,first_source_offset,last_source_offset,is_protected)
+        VALUES('Tester','Old','2026-09-05 10:00:00','2026-09-05 10:00:00','slain','fixture',1,9,1),
+        ('Tester','Boundary','2026-09-05 10:00:00','2026-09-05 10:00:00','slain','fixture',10,20,1),
+        ('Tester','Ordinary','2026-09-05 10:00:00','2026-09-05 10:00:00','slain','fixture',30,40,0),
+        ('Tester','Other source','2026-09-05 10:00:00','2026-09-05 10:00:00','slain','other',50,60,1);
+        INSERT INTO purged_damage_encounter_ranges(source_file,first_source_offset,last_source_offset,character_name,mob_name,started_at)
+        VALUES('fixture',2,8,'Tester','Old purge','2026-09-05 10:00:00'),('fixture',21,25,'Tester','Later purge','2026-09-05 10:00:00');
+        DROP INDEX idx_protected_damage_ranges_source_end; DROP INDEX idx_purged_damage_ranges_source_end;
+        DELETE FROM schema_migrations WHERE version=67;").unwrap();
+    drop(db);
+    assert_eq!(database.migrate().unwrap(), 67);
+    assert_eq!(database.migrate().unwrap(), 67);
+    let db = database.connect().unwrap();
+    assert_eq!(scalar(&db, "SELECT COUNT(*) FROM damage_encounters"), 4);
+    assert_eq!(
+        scalar(&db, "SELECT COUNT(*) FROM purged_damage_encounter_ranges"),
+        2
+    );
+    assert_eq!(
+        super::load_suppressed_combat_ranges(&db, "fixture", 20).unwrap(),
+        vec![(10, 20), (21, 25)]
+    );
+    let plan = db
+        .prepare(&format!(
+            "EXPLAIN QUERY PLAN {}",
+            super::SUPPRESSED_COMBAT_RANGES_SQL
+        ))
+        .unwrap()
+        .query_map(rusqlite::params!["fixture", 20, "fixture", 20], |row| {
+            row.get::<_, String>(3)
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+        .join("\n");
+    assert!(
+        plan.contains("idx_protected_damage_ranges_source_end")
+            && plan.contains("idx_purged_damage_ranges_source_end")
+            && plan.matches("last_source_offset>?").count() == 2,
+        "{plan}"
+    );
+    db.execute_batch("UPDATE damage_encounters SET is_protected=1 WHERE mob_name='Ordinary'; UPDATE damage_encounters SET is_protected=0 WHERE mob_name='Boundary';").unwrap();
+    assert_eq!(
+        super::load_suppressed_combat_ranges(&db, "fixture", 20).unwrap(),
+        vec![(21, 25), (30, 40)]
     );
 }
 
@@ -426,11 +548,28 @@ fn run_raid_live_burst(canonical: bool) {
     const RATE: usize = 20_000;
     const APPEND: usize = 1000;
     let weapon_lookup_index = std::env::var("ELT_BENCH_WEAPON_LOOKUP_INDEX").as_deref() == Ok("1");
+    let history_rows = setting("ELT_BENCH_RAID_HISTORY_ROWS", 0, 0, 200_000) as i64;
+    let mut read_modes = vec![(false, false), (true, false)];
+    if std::env::var("ELT_BENCH_RAID_SHELL").as_deref() == Ok("1") {
+        read_modes.push((false, true));
+    }
     let mut runs = Vec::new();
-    for chart_reads in [false, true] {
+    for (chart_reads, shell_only) in read_modes {
         let dir = tempfile::tempdir().unwrap();
         let database = open_fixture_database(&dir.path().join("loot.db"), canonical);
-        let db = database.connect().unwrap();
+        let mut db = database.connect().unwrap();
+        if history_rows > 0 {
+            // A separate source avoids inventing reused offsets in the
+            // active test log. Normal triggers maintain the read summaries.
+            let tx = db.transaction().unwrap();
+            tx.execute("WITH RECURSIVE nums(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM nums WHERE n<?)
+                INSERT INTO damage_encounters(id,character_name,mob_name,started_at,last_damage_at,ended_at,total_damage,melee_damage,hit_count,max_hit,outcome,source_file,first_source_offset,last_source_offset)
+                SELECT n,'Tester','An old raid target','2020-01-01 00:00:00','2020-01-01 00:00:05','2020-01-01 00:00:05',300,300,6,50,'slain','raid-history-fixture',n*100,n*100+6 FROM nums", [history_rows]).unwrap();
+            tx.execute_batch("WITH offsets(n) AS (SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5 UNION ALL SELECT 6)
+                INSERT INTO damage_events(encounter_id,happened_at,damage_type,attack_kind,damage,raw_line,source_file,source_offset,attacker_name)
+                SELECT e.id,'2020-01-01 00:00:01','melee','crush',50,'[Wed Jan 01 00:00:01 2020] Previous fighter crushes an old raid target for 50 points of damage.','raid-history-fixture',e.first_source_offset+o.n,'Previous fighter' FROM damage_encounters e CROSS JOIN offsets o WHERE e.source_file='raid-history-fixture';").unwrap();
+            tx.commit().unwrap();
+        }
         db.execute(
             "INSERT INTO app_settings(key,value) VALUES('active_character','Tester')",
             [],
@@ -455,10 +594,21 @@ fn run_raid_live_burst(canonical: bool) {
             assert!(offsets[&log] > before);
         }
         let db = database.connect().unwrap();
-        let id = scalar(&db, "SELECT id FROM damage_encounters");
-        assert_eq!(scalar(&db, "SELECT COUNT(*) FROM damage_encounters"), 1);
+        let id = scalar(
+            &db,
+            "SELECT id FROM damage_encounters WHERE outcome='active'",
+        );
         assert_eq!(
-            scalar(&db, "SELECT COUNT(*) FROM damage_participant_summaries"),
+            scalar(&db, "SELECT COUNT(*) FROM damage_encounters"),
+            1 + history_rows
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT COUNT(*) FROM damage_participant_summaries WHERE encounter_id=?",
+                [id],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
             FIGHTERS as i64
         );
         drop(db);
@@ -473,22 +623,32 @@ fn run_raid_live_burst(canonical: bool) {
         let elapsed = std::thread::scope(|scope| {
             let _consumer_guard = SignalOnDrop(&consumer_done);
             let wall = Instant::now();
-            let chart_worker = chart_reads.then(|| {
+            let chart_worker = (chart_reads || shell_only).then(|| {
                 scope.spawn(|| {
                     let mut samples = Vec::new();
                     while !consumer_done.load(Ordering::Acquire) {
-                        let t = Instant::now();
-                        let _ =
-                            crate::application::damage_meter::load(&database, id, names.clone())
+                        let (meter, momentum) = if chart_reads {
+                            let t = Instant::now();
+                            let _ = crate::application::damage_meter::load(
+                                &database,
+                                id,
+                                names.clone(),
+                            )
+                            .unwrap();
+                            let meter = t.elapsed().as_secs_f64() * 1000.0;
+                            let t = Instant::now();
+                            let _ = crate::application::damage_meter::load_momentum(&database, id)
                                 .unwrap();
-                        let meter = t.elapsed().as_secs_f64() * 1000.0;
+                            (meter, t.elapsed().as_secs_f64() * 1000.0)
+                        } else {
+                            (0.0, 0.0)
+                        };
                         let t = Instant::now();
-                        let _ =
-                            crate::application::damage_meter::load_momentum(&database, id).unwrap();
-                        let momentum = t.elapsed().as_secs_f64() * 1000.0;
-                        let t = Instant::now();
-                        let _ =
-                            crate::application::data::global_combat_snapshot(&database).unwrap();
+                        let _ = crate::application::data::global_combat_snapshot_mode(
+                            &database,
+                            !shell_only,
+                        )
+                        .unwrap();
                         let global = t.elapsed().as_secs_f64() * 1000.0;
                         samples.push([meter, momentum, global]);
                         std::thread::sleep(Duration::from_millis(500));
@@ -544,18 +704,35 @@ fn run_raid_live_burst(canonical: bool) {
         });
         let db = database.connect().unwrap();
         let expected = (PREFILL + BURST) as i64;
-        assert_eq!(scalar(&db, "SELECT COUNT(*) FROM damage_encounters"), 1);
-        assert_eq!(scalar(&db, "SELECT COUNT(*) FROM damage_events"), expected);
         assert_eq!(
-            scalar(&db, "SELECT SUM(damage) FROM damage_events"),
+            scalar(&db, "SELECT COUNT(*) FROM damage_encounters"),
+            1 + history_rows
+        );
+        assert_eq!(
+            scalar(&db, "SELECT COUNT(*) FROM damage_events"),
+            expected + history_rows * 6
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT SUM(damage) FROM damage_events WHERE encounter_id=?",
+                [id],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
             expected * 50
         );
         assert_eq!(
-            scalar(&db, "SELECT COUNT(*) FROM damage_participant_summaries"),
+            db.query_row(
+                "SELECT COUNT(*) FROM damage_participant_summaries WHERE encounter_id=?",
+                [id],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
             FIGHTERS as i64
         );
+        assert_eq!(scalar(&db,"SELECT COALESCE(SUM(damage),0) FROM damage_events WHERE source_file='raid-history-fixture'"),history_rows*300);
         assert_eq!(offsets[&log], fs::metadata(&log).unwrap().len());
-        assert!(!chart_reads || !chart_times.is_empty());
+        assert!(!(chart_reads || shell_only) || !chart_times.is_empty());
         let meter = serde_json::to_value(
             crate::application::damage_meter::load(&database, id, names.clone()).unwrap(),
         )
@@ -568,6 +745,9 @@ fn run_raid_live_burst(canonical: bool) {
             );
         }
         let p95 = |index: usize| {
+            if shell_only && index < 2 {
+                return None;
+            }
             let mut values = chart_times.iter().map(|row| row[index]).collect::<Vec<_>>();
             values.sort_by(f64::total_cmp);
             values
@@ -602,7 +782,7 @@ fn run_raid_live_burst(canonical: bool) {
                 }
             }
         }
-        let run = json!({"chartReads":chart_reads,"weaponLookupIndex":weapon_lookup_index,"generationWriter":crate::application::log_source_identity::generation_writer_enabled(&database),"fighters":FIGHTERS,"prefillEvents":PREFILL,"burstEvents":BURST,"offeredLinesPerSecond":RATE,"drainSeconds":elapsed.as_secs_f64(),"wallLinesPerSecond":BURST as f64/elapsed.as_secs_f64(),"peakBacklogBytes":peak_backlog,"maxBatchMs":max_batch_ms,"chartSamples":chart_times.len(),"meterP95Ms":p95(0),"momentumP95Ms":p95(1),"globalP95Ms":p95(2),"shellReadMs":shell_read_ms,"fullReadMs":full_read_ms,"finalBacklogBytes":0,"totalDamage":expected*50});
+        let run = json!({"chartReads":chart_reads,"shellOnly":shell_only,"weaponLookupIndex":weapon_lookup_index,"generationWriter":crate::application::log_source_identity::generation_writer_enabled(&database),"fighters":FIGHTERS,"historyEncounters":history_rows,"historyDamageEvents":history_rows*6,"databaseBytes":scalar(&db,"PRAGMA page_count")*scalar(&db,"PRAGMA page_size"),"prefillEvents":PREFILL,"burstEvents":BURST,"offeredLinesPerSecond":RATE,"drainSeconds":elapsed.as_secs_f64(),"wallLinesPerSecond":BURST as f64/elapsed.as_secs_f64(),"peakBacklogBytes":peak_backlog,"maxBatchMs":max_batch_ms,"chartSamples":chart_times.len(),"meterP95Ms":p95(0),"momentumP95Ms":p95(1),"globalP95Ms":p95(2),"shellReadMs":shell_read_ms,"fullReadMs":full_read_ms,"finalBacklogBytes":0,"totalDamage":expected*50});
         println!("RAID_LIVE_BURST_PROGRESS {run}");
         runs.push(run);
     }
@@ -1508,15 +1688,29 @@ fn mixed_live_ingestion_baseline() {
 fn run_mixed_live_ingestion_baseline(canonical: bool) {
     // 142,858 rounds are required for the ten-minute 5,000-lines/sec gate.
     // Keep the opt-in fixture bounded even when environment input is invalid.
-    let rounds = setting("ELT_BENCH_ROUNDS", 300, 1, 150_000);
+    let endurance = std::env::var("ELT_BENCH_ENDURANCE").as_deref() == Ok("1");
+    let rounds = if endurance {
+        setting("ELT_BENCH_ROUNDS", ENDURANCE_ROUNDS, 1, ENDURANCE_ROUNDS)
+    } else {
+        setting("ELT_BENCH_ROUNDS", 300, 1, 150_000)
+    };
     let batch_rounds = setting("ELT_BENCH_BATCH_ROUNDS", 10, 1, 1000);
-    let offered_rate = setting("ELT_BENCH_RATE", 0, 0, 20_000);
+    let offered_rate = setting(
+        "ELT_BENCH_RATE",
+        if endurance { 1000 } else { 0 },
+        0,
+        20_000,
+    );
     let overlap = std::env::var("ELT_BENCH_OVERLAP").as_deref() == Ok("1");
     let concurrent = std::env::var("ELT_BENCH_ASYNC").as_deref() == Ok("1");
     let contention = concurrent && std::env::var("ELT_BENCH_CONTENTION").as_deref() == Ok("1");
     let real_notifications = concurrent && std::env::var("ELT_BENCH_NOTIFY").as_deref() == Ok("1");
     let source_shadow = crate::application::log_source_identity::enabled();
     let lines = rounds * LINES_PER_FIGHT;
+    if endurance {
+        assert!(offered_rate == 1000 && concurrent && contention && overlap, "endurance requires 1,000 lines/sec, independent production, competing writers and overlapping spell fixture");
+    }
+    let directory = mixed_fixture_directory(endurance, lines);
     let sample = fixture(0, 1, overlap);
     let envelope_start = Instant::now();
     for _ in 0..rounds {
@@ -1536,7 +1730,6 @@ fn run_mixed_live_ingestion_baseline(canonical: bool) {
     let parser_seconds = parser_start.elapsed().as_secs_f64();
     assert!(recognized > lines / 2);
 
-    let directory = tempfile::tempdir().unwrap();
     let database = open_fixture_database(&directory.path().join("loot.db"), canonical);
     // Isolate the cost of closing the last SQLite handle between batches
     // without changing the parser or reusing prepared statements. This is
@@ -1725,6 +1918,14 @@ fn run_mixed_live_ingestion_baseline(canonical: bool) {
                     waits.push(committed.saturating_duration_since(available));
                 }
                 if last_progress.elapsed() >= Duration::from_secs(30) {
+                    if endurance {
+                        let free = fixture_available_disk_bytes(directory.path())
+                            .expect("could not verify remaining endurance disk capacity");
+                        assert!(
+                            free >= ENDURANCE_DISK_RESERVE,
+                            "stopping disposable endurance fixture to preserve 10 GiB free space"
+                        );
+                    }
                     println!("INGESTION_BENCHMARK_PROGRESS committed_append_batches={} total_append_batches={} committed_bytes={} elapsed_seconds={:.1}",waits.len(),rounds.div_ceil(batch_rounds),offsets[&log],start.elapsed().as_secs_f64());
                     last_progress = Instant::now();
                 }
@@ -1944,5 +2145,6 @@ fn run_mixed_live_ingestion_baseline(canonical: bool) {
     });
     result["keepConnectionOpen"] = json!(keep_connection_open);
     result["reuseWriterConnection"] = json!(reuse_writer_connection);
+    result["endurance"] = json!(endurance);
     println!("INGESTION_BENCHMARK_JSON {result}");
 }

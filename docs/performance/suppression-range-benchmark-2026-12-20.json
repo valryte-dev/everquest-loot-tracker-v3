@@ -1,0 +1,74 @@
+{
+  "encounters": 142858,
+  "matchedRanges": [
+    [
+      1420000,
+      1420005
+    ],
+    [
+      1420011,
+      1420019
+    ]
+  ],
+  "newMs": [
+    0.0421,
+    0.0123,
+    0.0107,
+    0.0099,
+    0.0096,
+    0.0094,
+    0.0092,
+    0.0092,
+    0.0092,
+    0.0092,
+    0.009300000000000001,
+    0.009300000000000001,
+    0.0094,
+    0.009300000000000001,
+    0.0092,
+    0.0092,
+    0.009099999999999999,
+    0.0108,
+    0.0092,
+    0.009099999999999999
+  ],
+  "newPlan": [
+    "MERGE (UNION ALL)",
+    "LEFT",
+    "SEARCH purged_damage_encounter_ranges USING COVERING INDEX idx_bench_purged_range_end (source_file=? AND last_source_offset>?)",
+    "USE TEMP B-TREE FOR ORDER BY",
+    "RIGHT",
+    "SEARCH damage_encounters USING COVERING INDEX idx_bench_protected_ranges (source_file=? AND last_source_offset>?)",
+    "USE TEMP B-TREE FOR ORDER BY"
+  ],
+  "oldMs": [
+    9.7576,
+    9.668700000000001,
+    10.034899999999999,
+    9.758299999999998,
+    9.9032,
+    9.6551,
+    10.5499,
+    9.841600000000001,
+    10.3363,
+    9.6779,
+    9.5507,
+    9.8592,
+    9.507299999999999,
+    9.7483,
+    9.5958,
+    9.717699999999999,
+    10.228599999999998,
+    9.793700000000001,
+    9.6799,
+    10.1849
+  ],
+  "oldPlan": [
+    "MERGE (UNION ALL)",
+    "LEFT",
+    "SEARCH purged_damage_encounter_ranges USING COVERING INDEX idx_purged_damage_ranges_source_offsets (source_file=?)",
+    "RIGHT",
+    "SEARCH damage_encounters USING INDEX sqlite_autoindex_damage_encounters_1 (source_file=?)"
+  ],
+  "purgedRanges": 100001
+}

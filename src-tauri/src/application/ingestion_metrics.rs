@@ -89,6 +89,8 @@ pub(super) struct Totals {
     notifications: u64,
     notifications_queue_full: u64,
     read_us: u64,
+    suppression_lookup_us: u64,
+    connection_close_us: u64,
     parse_us: u64,
     apply_us: u64,
     dot_us: u64,
@@ -144,6 +146,8 @@ pub(super) struct Batch {
     pub(super) connections: u64,
     pub(super) row_changes: u64,
     pub(super) read: Duration,
+    pub(super) suppression_lookup: Duration,
+    pub(super) connection_close: Duration,
     pub(super) parse: Duration,
     pub(super) apply: Duration,
     pub(super) dot: Duration,
@@ -167,6 +171,8 @@ impl Batch {
             connections: 0,
             row_changes: 0,
             read: Duration::ZERO,
+            suppression_lookup: Duration::ZERO,
+            connection_close: Duration::ZERO,
             parse: Duration::ZERO,
             apply: Duration::ZERO,
             dot: Duration::ZERO,
@@ -194,6 +200,8 @@ impl Drop for Batch {
         total.bytes_read += self.bytes_read;
         total.connections += self.connections;
         total.read_us += micros(self.read);
+        total.suppression_lookup_us += micros(self.suppression_lookup);
+        total.connection_close_us += micros(self.connection_close);
         total.parse_us += micros(self.parse);
         total.apply_us += micros(self.apply);
         total.dot_us += micros(self.dot);

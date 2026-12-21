@@ -30,10 +30,13 @@ The architecture work was delivered as additive, independently tagged checkpoint
 | `pre-raid-chart-read-optimization-2026-12-20` | Schema-64 single-generation-cursor and copied fixture recovery checkpoint before live raid read-model work (`a0ea971`). |
 | `raid-chart-performance-verified-2026-12-20` | Verified schema-65 baseline before the compact shell combat request and metadata-only source coverage report (`9e319c6`). |
 | `pre-persistent-source-mode-2026-12-20` | Verified compact combat shell and source coverage baseline before the persistent database-scoped writer mode (`9f86abe`). |
+| `pre-suppression-range-optimization-2026-12-20` | Schema-66 persistent fixture mode and restore guard; extreme mixed-stress baseline before indexed suppression ranges (`70cbbf0`). |
 
 ## High-throughput ingestion branch checkpoints (2026-12-20)
 
 Schema 66 adds only the singleton source identity mode with the default `legacy`. A normal database migrated by this build therefore retains the existing event identity and remains readable by the schema-65 checkpoint. Canonical mode is still fixture-only. Do not launch any pre-compatibility executable against a database that has been marked canonical and ingested opaque keys; use the verified legacy backup or a future compatible offline recovery build.
+
+Schema 67 adds only two range-end indexes, one limited to protected encounters and one on purged ranges. The protected and purged rows, original uniqueness constraints, and retention behavior remain unchanged. The schema-66 code can continue to read the database in legacy mode, ignoring the added indexes. Do not drop the indexes while running the schema-67 query path.
 
 The initial changes preserve schema 58; subsequent migrations 59 and 60 only add indexes. No data rewrites or retention changes are required. Reverting application code does not revert or delete user records. A confirmed proc can now link its `proc_occurrences.damage_event_id` to an existing original damage event instead of a synthetic `proc://` row. The old build can still read the damage amount and proc summary, but the old detailed source label does not recognize that linked original event as a proc.
 

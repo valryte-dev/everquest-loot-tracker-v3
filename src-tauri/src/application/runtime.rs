@@ -3579,12 +3579,11 @@ fn process_log_batch(
         batch.writer_wait = start.elapsed();
         batch.connections += u64::from(reusable_connection.is_none());
     }
-    let mut fresh_connection;
+    let mut fresh_connection = None;
     let connection = if let Some(connection) = reusable_connection {
         connection
     } else {
-        fresh_connection = database.connect().map_err(|error| error.to_string())?;
-        &mut fresh_connection
+        fresh_connection.insert(database.connect().map_err(|error| error.to_string())?)
     };
     let changes_before = metrics
         .as_ref()
@@ -3645,8 +3644,12 @@ fn process_log_batch(
         .filter(|_| generation_writer)
         .map(|observation| observation.event_key.as_str())
         .unwrap_or(&physical_path);
+    let suppression_started = metrics.as_ref().map(|_| Instant::now());
     let purged_ranges =
         load_suppressed_combat_ranges(&transaction, source_file, line_offset as i64)?;
+    if let (Some(batch), Some(start)) = (metrics.as_mut(), suppression_started) {
+        batch.suppression_lookup = start.elapsed();
+    }
     let live_weapon_loadout_id = transaction
         .query_row(
             "SELECT id FROM character_weapon_loadouts
@@ -3803,17 +3806,23 @@ fn process_log_batch(
     let commit_started = metrics.as_ref().map(|_| Instant::now());
     transaction.commit().map_err(|error| error.to_string())?;
     *offset = line_offset;
-    if let (Some(batch), Some(transaction_start), Some(commit_start), Some(hold_start)) = (
-        metrics.as_mut(),
-        transaction_started,
-        commit_started,
-        hold_started,
-    ) {
+    if let (Some(batch), Some(transaction_start), Some(commit_start)) =
+        (metrics.as_mut(), transaction_started, commit_started)
+    {
         batch.transaction = transaction_start.elapsed();
         batch.commit = commit_start.elapsed();
-        batch.writer_hold = hold_start.elapsed();
         batch.row_changes = connection.total_changes().saturating_sub(changes_before);
         batch.committed(line_offset);
+    }
+    // Last-handle WAL checkpoint/close can be expensive. Measure it before
+    // the writer guard is released; the transaction timer excludes it.
+    let close_started = metrics.as_ref().map(|_| Instant::now());
+    drop(fresh_connection);
+    if let (Some(batch), Some(close_start), Some(hold_start)) =
+        (metrics.as_mut(), close_started, hold_started)
+    {
+        batch.connection_close = close_start.elapsed();
+        batch.writer_hold = hold_start.elapsed();
     }
     let elapsed = batch_started.elapsed();
     if elapsed >= Duration::from_secs(1) {
@@ -3859,10 +3868,10 @@ fn offset_in_ranges(ranges: &[(i64, i64)], offset: i64) -> bool {
 }
 
 const SUPPRESSED_COMBAT_RANGES_SQL: &str =
-    "SELECT first_source_offset,last_source_offset FROM purged_damage_encounter_ranges
+    "SELECT first_source_offset,last_source_offset FROM purged_damage_encounter_ranges INDEXED BY idx_purged_damage_ranges_source_end
              WHERE source_file=? AND last_source_offset>=?
              UNION ALL
-             SELECT first_source_offset,last_source_offset FROM damage_encounters
+             SELECT first_source_offset,last_source_offset FROM damage_encounters INDEXED BY idx_protected_damage_ranges_source_end
              WHERE source_file=? AND is_protected=1 AND last_source_offset>=?
              ORDER BY first_source_offset";
 

@@ -1097,6 +1097,59 @@ pub fn global_combat_snapshot_mode(
     Ok(snapshot)
 }
 
+/// A compact subscriber can share a full meter's cached database read without
+/// also serializing its spell/activity/DPS detail into another window. The
+/// cached value remains intact for the full consumer.
+pub(super) fn compact_combat_projection(snapshot: &Value) -> Value {
+    let Some(root) = snapshot.as_object() else {
+        return snapshot.clone();
+    };
+    let mut encounters = Vec::new();
+    if let Some(rows) = snapshot["damageEncounters"].as_array() {
+        for row in rows {
+            let Some(fields) = row.as_object() else {
+                encounters.push(row.clone());
+                continue;
+            };
+            let mut projected = Map::new();
+            for (key, value) in fields {
+                match key.as_str() {
+                    "activeDots" | "spellMetrics" | "procCount" | "directProcDamage"
+                    | "dotDamage" | "procDotDamage" | "totalProcDamage" | "trackedSpells" => {}
+                    "players" => {
+                        let mut players = value.clone();
+                        if let Some(players) = players.as_array_mut() {
+                            for player in players {
+                                if let Some(fields) = player.as_object_mut() {
+                                    fields.remove("recentDamage12");
+                                }
+                            }
+                        }
+                        projected.insert(key.clone(), players);
+                    }
+                    _ => {
+                        projected.insert(key.clone(), value.clone());
+                    }
+                }
+            }
+            encounters.push(Value::Object(projected));
+        }
+    }
+    let mut compact = Map::new();
+    for (key, value) in root {
+        if !matches!(
+            key.as_str(),
+            "damageEncounters" | "clericHealCalls" | "guildSlowCalls"
+        ) {
+            compact.insert(key.clone(), value.clone());
+        }
+    }
+    compact.insert("damageEncounters".into(), Value::Array(encounters));
+    compact.insert("clericHealCalls".into(), json!([]));
+    compact.insert("guildSlowCalls".into(), json!([]));
+    Value::Object(compact)
+}
+
 pub fn page_snapshot(database: &Database, page: &str) -> Result<Value, String> {
     snapshot_selected(database, Some(page))
 }
@@ -2838,9 +2891,9 @@ fn err(error: rusqlite::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        activity_history_snapshot, damage_encounter_details, global_combat_snapshot,
-        global_combat_snapshot_mode, mutate, normalize_compound, page_fields, page_snapshot,
-        snapshot,
+        activity_history_snapshot, compact_combat_projection, damage_encounter_details,
+        global_combat_snapshot, global_combat_snapshot_mode, mutate, normalize_compound,
+        page_fields, page_snapshot, snapshot,
     };
     use crate::infrastructure::database::Database;
     use rusqlite::params;
@@ -3841,6 +3894,11 @@ mod tests {
             17
         );
         let compact = global_combat_snapshot_mode(&database, false).unwrap();
+        let projected = compact_combat_projection(&status);
+        assert_eq!(projected["damageEncounters"], compact["damageEncounters"]);
+        assert_eq!(projected["clericHealCalls"], compact["clericHealCalls"]);
+        assert_eq!(projected["guildSlowCalls"], compact["guildSlowCalls"]);
+        assert!(status["damageEncounters"][0].get("trackedSpells").is_some());
         let full_fight = &status["damageEncounters"][0];
         let compact_fight = &compact["damageEncounters"][0];
         for key in [

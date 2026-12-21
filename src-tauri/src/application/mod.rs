@@ -745,12 +745,21 @@ pub async fn global_status_snapshot(
                             && (captured_at.elapsed() < Duration::from_secs(1)
                                 || !live_dps_needs_decay(cached)))) =>
             {
-                cached.clone()
+                if !full_combat && *cached_full {
+                    data::compact_combat_projection(cached)
+                } else {
+                    cached.clone()
+                }
             }
             _ => {
                 let fresh = data::global_combat_snapshot_mode(&database, load_full)?;
-                cache.entry = Some((revision, Instant::now(), load_full, fresh.clone()));
-                fresh
+                let response = if !full_combat && load_full {
+                    data::compact_combat_projection(&fresh)
+                } else {
+                    fresh.clone()
+                };
+                cache.entry = Some((revision, Instant::now(), load_full, fresh));
+                response
             }
         };
         drop(cache);

@@ -465,7 +465,7 @@ mod tests {
             .unwrap();
         db.execute_batch("DROP INDEX idx_damage_events_meter_direct_spell; DELETE FROM schema_migrations WHERE version>=65;").unwrap();
         drop(db);
-        assert_eq!(database.migrate().unwrap(), 66);
+        assert_eq!(database.migrate().unwrap(), 67);
         let db = database.connect().unwrap();
         assert_eq!(
             db.query_row("SELECT COUNT(*) FROM damage_events", [], |row| row
