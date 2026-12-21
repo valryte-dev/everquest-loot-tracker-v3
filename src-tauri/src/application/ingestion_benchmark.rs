@@ -663,17 +663,46 @@ fn canonical_live_writer_recovers_replacement_alias_and_restart() {
         fs::write(&log, &second.as_bytes()[..split]).unwrap();
         process_log_internal(&database, &log, &mut offsets, &mut mobs, Some(&mut tracker)).unwrap();
         assert_eq!(offsets[&log], split as u64);
+        // Resume the new namespace from an actual SQLite online backup, not
+        // merely from the same open file. Keep the original fixture untouched.
+        let recovery_path = dir.path().join("recovery.db");
+        let original_damage = scalar(&db, "SELECT SUM(damage) FROM damage_events");
+        let mut recovered = Connection::open(&recovery_path).unwrap();
+        rusqlite::backup::Backup::new(&db, &mut recovered)
+            .unwrap()
+            .run_to_completion(64, Duration::from_millis(1), None)
+            .unwrap();
+        drop(recovered);
         drop(tracker);
         drop(db);
         drop(database);
         fs::write(&log, second.as_bytes()).unwrap();
-        let database = Database::open(&db_path).unwrap();
+        let database = Database::open(&recovery_path).unwrap();
+        database.migrate().unwrap();
         let mut tracker =
             DotTracker::new(SpellCatalog::open(dir.path().join("spells.db")).unwrap());
         let cursor = super::initial_live_offset(&database, &log, second.len() as u64).unwrap();
         let mut offsets = HashMap::from([(log.clone(), cursor), (rotated.clone(), 0)]);
         let mut mobs = HashMap::new();
         assert_eq!(cursor, split as u64);
+        let db = database.connect().unwrap();
+        let before = scalar(&db, "SELECT SUM(damage) FROM damage_events");
+        db.execute_batch("CREATE TRIGGER canonical_cursor_failure BEFORE UPDATE OF live_offset ON log_sources BEGIN SELECT RAISE(ABORT,'fixture failure'); END;").unwrap();
+        assert!(
+            process_log_internal(&database, &log, &mut offsets, &mut mobs, Some(&mut tracker))
+                .is_err()
+        );
+        assert_eq!(offsets[&log], cursor);
+        assert_eq!(scalar(&db, "SELECT SUM(damage) FROM damage_events"), before);
+        assert_eq!(
+            scalar(
+                &db,
+                "SELECT live_offset FROM log_sources ORDER BY id DESC LIMIT 1"
+            ),
+            cursor as i64
+        );
+        db.execute_batch("DROP TRIGGER canonical_cursor_failure;")
+            .unwrap();
         process_log_internal(&database, &log, &mut offsets, &mut mobs, Some(&mut tracker)).unwrap();
         assert_eq!(offsets[&log], second.len() as u64);
         // Reading the original generation at its rotated alias must not
@@ -690,6 +719,7 @@ fn canonical_live_writer_recovers_replacement_alias_and_restart() {
         let db = database.connect().unwrap();
         for (sql, expected) in [
             ("SELECT COUNT(*) FROM log_sources", 2),
+            ("SELECT COUNT(*) FROM live_log_cursors", 0),
             ("SELECT COUNT(*) FROM damage_encounters", 2),
             ("SELECT SUM(damage) FROM damage_events", 750),
             ("SELECT COUNT(*) FROM damage_events", 12),
@@ -705,6 +735,30 @@ fn canonical_live_writer_recovers_replacement_alias_and_restart() {
             ("SELECT SUM(mismatch_count) FROM log_sources", 0),
         ] {
             assert_eq!(scalar(&db, sql), expected, "{sql}");
+        }
+        let original = Connection::open(&db_path).unwrap();
+        assert_eq!(
+            scalar(&original, "SELECT SUM(damage) FROM damage_events"),
+            original_damage
+        );
+        assert_eq!(
+            scalar(
+                &original,
+                "SELECT live_offset FROM log_sources ORDER BY id DESC LIMIT 1"
+            ),
+            split as i64
+        );
+        for connection in [&original, &db] {
+            assert_eq!(
+                connection
+                    .query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))
+                    .unwrap(),
+                "ok"
+            );
+            assert_eq!(
+                scalar(connection, "SELECT COUNT(*) FROM pragma_foreign_key_check"),
+                0
+            );
         }
     });
 }
@@ -1309,7 +1363,20 @@ fn run_mixed_live_ingestion_baseline() {
     let timers = scalar(&db, "SELECT COUNT(*) FROM spawn_timer_trigger_history");
     let xp = scalar(&db, "SELECT COUNT(*) FROM experience_gain_events");
     let heals = scalar(&db, "SELECT COUNT(*) FROM cleric_heal_calls");
-    let persisted_offset = scalar(&db, "SELECT byte_offset FROM live_log_cursors");
+    let generation_writer = crate::application::log_source_identity::generation_writer_enabled();
+    let persisted_offset = if generation_writer {
+        assert_eq!(scalar(&db, "SELECT COUNT(*) FROM live_log_cursors"), 0);
+        scalar(&db, "SELECT MAX(live_offset) FROM log_sources")
+    } else {
+        scalar(&db, "SELECT byte_offset FROM live_log_cursors")
+    };
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT CAST(value AS INTEGER) FROM app_settings WHERE key='active_log_offset'"
+        ),
+        persisted_offset
+    );
     let duplicate_offsets = scalar(&db, "SELECT COUNT(*) FROM (SELECT source_file,source_offset FROM damage_events GROUP BY source_file,source_offset HAVING COUNT(*)>1)");
     let database_bytes = scalar(&db, "PRAGMA page_count") * scalar(&db, "PRAGMA page_size");
     if damage != 375 * rounds as i64 {

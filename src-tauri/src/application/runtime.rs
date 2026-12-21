@@ -3733,20 +3733,27 @@ fn process_log_batch(
                 .map(String::as_str),
         )?;
     }
-    transaction.execute(
+    // The compatibility reader resumes from the generation cursor. Keeping
+    // a second physical-path cursor in this mode is redundant and adds a
+    // write to every live transaction. Leave legacy cursor rows intact for
+    // pre-cutover bootstrap and keep the active-path progress projection below.
+    if !generation_writer {
+        transaction.execute(
         "INSERT INTO live_log_cursors(source_file,byte_offset,file_size,updated_at)
          VALUES(?,?,?,CURRENT_TIMESTAMP)
          ON CONFLICT(source_file) DO UPDATE SET
              byte_offset=excluded.byte_offset,file_size=excluded.file_size,updated_at=CURRENT_TIMESTAMP",
         params![physical_path,line_offset as i64,size as i64],
-    ).map_err(|error|error.to_string())?;
+        ).map_err(|error|error.to_string())?;
+    }
     transaction
         .execute(
             "INSERT INTO app_settings(key,value) VALUES
                 ('active_log_path',?1),
                 ('active_log_offset',?2),
                 ('last_log_read_at',CURRENT_TIMESTAMP)
-             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value
+             WHERE app_settings.value<>excluded.value",
             params![physical_path, line_offset.to_string()],
         )
         .map_err(|error| error.to_string())?;
@@ -3850,7 +3857,7 @@ fn is_combat_event(event: &LogEvent) -> bool {
 }
 fn initial_live_offset(database: &Database, path: &Path, size: u64) -> Result<u64, String> {
     let source_file = path.display().to_string();
-    let connection = database.connect().map_err(|error| error.to_string())?;
+    let mut connection = database.connect().map_err(|error| error.to_string())?;
     let saved = connection
         .query_row(
             "SELECT byte_offset FROM live_log_cursors WHERE source_file=?",
@@ -3872,6 +3879,23 @@ fn initial_live_offset(database: &Database, path: &Path, size: u64) -> Result<u6
             .map_err(|error| error.to_string())?
             .unwrap_or(size),
     };
+
+    if super::log_source_identity::generation_writer_enabled() {
+        let mut file = File::open(path).map_err(|e| e.to_string())?;
+        let actual_size = file.metadata().map_err(|e| e.to_string())?.len();
+        let transaction = connection.transaction().map_err(|e| e.to_string())?;
+        let observed = super::log_source_identity::observe_with_mode(
+            &transaction,
+            &mut file,
+            &source_file,
+            &character_from_log(path).unwrap_or_else(|| "Unknown".into()),
+            actual_size,
+            offset,
+            true,
+        )?;
+        transaction.commit().map_err(|e| e.to_string())?;
+        return Ok(observed.offset);
+    }
 
     connection
         .execute(

@@ -222,3 +222,20 @@ Two same-binary pairs (opposite order) measured canonical live **and** historica
 | Max writer hold | 53.8 ms | 51.5 ms | 62.2 ms | 48.4 ms |
 
 All four runs matched every persisted oracle, zero losses/duplicates/final backlog, and the canonical generation/scan offsets agreed. The legacy control is comparable to or better than the previous schema-63 control. Although offered throughput is sustained, the repeatable canonical latency increase and roughly 2.6% service throughput loss are a real performance gate; do not activate. [Raw results](canonical-scanner-benchmark-2026-12-20.json). The legacy mode and previous rollback checkpoint remain available. Next optimization: remove the redundant physical live cursor update in canonical mode, since the generation cursor is already transactional and the diagnostic active offset is separate. Persistent activation/restore coordination and endurance remain open.
+
+### Single authoritative live cursor optimization
+
+The canonical fixture mode now persists only `log_sources.live_offset` and the associated boundary; the compatibility reader explicitly resolves the generation at startup. The physical `live_log_cursors` table is unchanged in legacy mode and retained as a bootstrap hint, not updated in canonical mode. Progress still comes from the committed `active_log_offset`/physical path settings. Identical settings are no longer rewritten. An injected failure of the remaining canonical cursor verifies that its event rows and pending proc state roll back together. The regression fixture now uses an actual SQLite online backup taken while the opaque-key fight is incomplete, reopens the copy, completes the exact fight, and verifies that the original remains at the earlier checkpoint. The mode remains fixture-only; this does not test changing the mode of a running installation.
+
+| Metric | Legacy control | Single-cursor canonical |
+|---|---:|---:|
+| Wall lines/sec | 5,001.31 | 5,001.52 |
+| Service lines/sec | 7,259.36 | 7,186.94 |
+| Append p95 | 46.4 ms | 51.3 ms |
+| Append p99 | 67.5 ms | 78.4 ms |
+| Interactive writer wait p95 | 26.4 ms | 27.0 ms |
+| Max writer hold | 50.2 ms | 59.4 ms |
+
+The same fixture matched every persisted event count, zero loss or duplicate offsets, no physical live cursor writes in canonical mode, exact generation progress and diagnostic offset. Compared with the previous canonical pair, this reduces p95 from 57–61 ms to 51.3 ms and service overhead versus the same-binary control from roughly 2.6% to 1.0%. A small measured p95/p99 penalty remains; a single improved pair is not proof of equivalent tail latency. [Raw results](single-generation-cursor-benchmark-2026-12-20.json). The production switch stays closed under the user's performance condition. Next steps: persistent database-scoped compatibility mode and coordinated restore, preflight of existing generation ownership, longer repeated mixed-load runs and a representative actual raid/UI test before activation. No remote push, public release, retention changes or primary database writes authorized or performed.
+
+Final full validation including the copied-database recovery test: 296 Rust tests (five opt-in ignored), 228 frontend tests, strict Clippy, formatting, production TypeScript and standalone Windows build all passed at 18:07:22 Mountain time. Both copied and original fixture databases passed `integrity_check` and `foreign_key_check`. Local verified checkpoint: `canonical-generation-cursor-verified-2026-12-20`. The executable retains legacy production ingestion; it is not the final activation-ready compatibility build.
