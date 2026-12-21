@@ -625,6 +625,91 @@ fn scanner_cursor_and_fingerprint_rollback_with_legacy_transaction() {
 }
 
 #[test]
+fn canonical_live_writer_recovers_replacement_alias_and_restart() {
+    crate::application::log_source_identity::with_generation_writer_for_test(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("loot.db");
+        let database = Database::open(&db_path).unwrap();
+        database.migrate().unwrap();
+        let log = dir.path().join("eqlog_Tester_P1999Green.txt");
+        let rotated = dir.path().join("eqlog_Tester_P1999Green.txt.1");
+        let first = fixture(0, 1, true);
+        let second = fixture(1, 1, true);
+        assert_eq!(first.len(), second.len());
+        fs::write(&log, first.as_bytes()).unwrap();
+        let mut tracker = fixture_tracker(dir.path());
+        let mut offsets = HashMap::from([(log.clone(), 0)]);
+        let mut mobs = HashMap::new();
+        process_log_internal(&database, &log, &mut offsets, &mut mobs, Some(&mut tracker)).unwrap();
+        assert_eq!(offsets[&log], first.len() as u64);
+        let db = database.connect().unwrap();
+        assert_eq!(scalar(&db, "SELECT SUM(damage) FROM damage_events"), 375);
+        db.execute("UPDATE damage_encounters SET is_protected=1", [])
+            .unwrap();
+        db.execute("INSERT INTO purged_damage_encounter_ranges(source_file,first_source_offset,last_source_offset,character_name,mob_name,started_at) VALUES(?,0,?,'Tester','a frost giant','2026-09-05 10:00:00')",rusqlite::params![log.display().to_string(),first.len()]).unwrap();
+        fs::rename(&log, &rotated).unwrap();
+        fs::write(&log, second.as_bytes()).unwrap();
+        let change =
+            process_log_internal(&database, &log, &mut offsets, &mut mobs, Some(&mut tracker))
+                .unwrap();
+        assert!(change.backlog);
+        assert_eq!(offsets[&log], 0);
+        assert_eq!(scalar(&db, "SELECT SUM(damage) FROM damage_events"), 375);
+        // Restart mid-proc in the new opaque namespace.
+        let split = second[..second.find("You crush a frost giant for 40").unwrap()]
+            .rfind('\n')
+            .unwrap()
+            + 1;
+        fs::write(&log, &second.as_bytes()[..split]).unwrap();
+        process_log_internal(&database, &log, &mut offsets, &mut mobs, Some(&mut tracker)).unwrap();
+        assert_eq!(offsets[&log], split as u64);
+        drop(tracker);
+        drop(db);
+        drop(database);
+        fs::write(&log, second.as_bytes()).unwrap();
+        let database = Database::open(&db_path).unwrap();
+        let mut tracker =
+            DotTracker::new(SpellCatalog::open(dir.path().join("spells.db")).unwrap());
+        let cursor = super::initial_live_offset(&database, &log, second.len() as u64).unwrap();
+        let mut offsets = HashMap::from([(log.clone(), cursor), (rotated.clone(), 0)]);
+        let mut mobs = HashMap::new();
+        assert_eq!(cursor, split as u64);
+        process_log_internal(&database, &log, &mut offsets, &mut mobs, Some(&mut tracker)).unwrap();
+        assert_eq!(offsets[&log], second.len() as u64);
+        // Reading the original generation at its rotated alias must not
+        // reinsert events or inherit the current file's attribution state.
+        process_log_internal(
+            &database,
+            &rotated,
+            &mut offsets,
+            &mut mobs,
+            Some(&mut tracker),
+        )
+        .unwrap();
+        assert_eq!(offsets[&rotated], first.len() as u64);
+        let db = database.connect().unwrap();
+        for (sql, expected) in [
+            ("SELECT COUNT(*) FROM log_sources", 2),
+            ("SELECT COUNT(*) FROM damage_encounters", 2),
+            ("SELECT SUM(damage) FROM damage_events", 750),
+            ("SELECT COUNT(*) FROM damage_events", 12),
+            ("SELECT COUNT(*) FROM proc_occurrences", 2),
+            ("SELECT COUNT(*) FROM dot_applications", 2),
+            ("SELECT COUNT(*) FROM loot_drops", 2),
+            ("SELECT COUNT(*) FROM experience_gain_events", 2),
+            ("SELECT COUNT(*) FROM cleric_heal_calls", 2),
+            (
+                "SELECT SUM(key_mismatch_count) FROM log_source_event_keys",
+                0,
+            ),
+            ("SELECT SUM(mismatch_count) FROM log_sources", 0),
+        ] {
+            assert_eq!(scalar(&db, sql), expected, "{sql}");
+        }
+    });
+}
+
+#[test]
 fn proposed_generation_key_separates_reused_offsets_and_preserved_ranges() {
     use crate::application::log_source_identity as identity;
     let dir = tempfile::tempdir().unwrap();
@@ -755,6 +840,20 @@ fn proposed_generation_key_separates_reused_offsets_and_preserved_ranges() {
 #[test]
 #[ignore = "opt-in performance benchmark; disposable database"]
 fn mixed_live_ingestion_baseline() {
+    if std::env::var("ELT_BENCH_GENERATION_WRITER").as_deref() == Ok("1") {
+        assert!(
+            crate::application::log_source_identity::enabled(),
+            "Enable historical shadow checks for this mixed benchmark"
+        );
+        crate::application::log_source_identity::with_generation_writer_for_test(
+            run_mixed_live_ingestion_baseline,
+        );
+    } else {
+        run_mixed_live_ingestion_baseline();
+    }
+}
+
+fn run_mixed_live_ingestion_baseline() {
     let rounds = setting("ELT_BENCH_ROUNDS", 300, 1, 100_000);
     let batch_rounds = setting("ELT_BENCH_BATCH_ROUNDS", 10, 1, 1000);
     let offered_rate = setting("ELT_BENCH_RATE", 0, 0, 20_000);
@@ -1119,7 +1218,7 @@ fn mixed_live_ingestion_baseline() {
         let rows=statement.query_map([],|row|row.get::<_,String>(3)).unwrap().collect::<Result<Vec<_>,_>>().unwrap();
         (name,rows)
     }).collect::<std::collections::BTreeMap<_,_>>();
-    let shadow_result = json!({"enabled":source_shadow,"generations":shadow_generations,"mismatches":shadow_mismatches,"keyMismatches":key_mismatches,"offset":shadow_offset,"scannerCursors":shadow_scanners,"scannerMismatches":scanner_mismatches,"scannerOffset":scanner_offset});
+    let shadow_result = json!({"enabled":source_shadow,"generationWriter":crate::application::log_source_identity::generation_writer_enabled(),"generations":shadow_generations,"mismatches":shadow_mismatches,"keyMismatches":key_mismatches,"offset":shadow_offset,"scannerCursors":shadow_scanners,"scannerMismatches":scanner_mismatches,"scannerOffset":scanner_offset});
     println!(
         "INGESTION_BENCHMARK_JSON {}",
         json!({

@@ -189,3 +189,20 @@ Final same-binary pair (210,000 live lines at 5,000/sec plus 100,000 history rec
 Both matched every event oracle. The two generation records, one scanner cursor and exact live offset reconciled with zero key, cursor or duplicate-damage disagreements. The 600,012-line extreme burst offered at 20,000/sec with all shadows enabled drained in approximately 58.3 seconds wall time, 10,289 lines/sec over ingest plus drain, with 65.5 ms maximum writer hold, 19.36 MB peak sampled backlog, zero final backlog, zero duplicates and all exact oracles. This is comparable to the previous schema-60 burst (10,280 lines/sec and 62.6 ms maximum hold) and shows no meaningful sustained throughput regression, not mathematically zero cost or sustained 20,000/sec. [Raw measurements](event-key-shadow-benchmark-2026-12-20.json).
 
 The next gate is the explicit compatibility/rollback policy in [source identity design](source-identity-design.md#cutover-and-rollback-decision-required). The schema and path resolver are additive, but pre-compatibility executables do not understand future opaque event keys or generation cursors. Do not activate the production writer until a compatible rollback build, live/historical generation-reader parity and copied-database activation/recovery are verified. The 5,000/sec ten-minute test, 24-hour endurance, cross-platform CI and real desktop UI responsiveness remain open. No production database mutation, new-key ingestion, remote push or public release was performed.
+
+### Canonical live writer (fixture-only)
+
+The user approved the compatibility/rollback policy. Checkpoint `pre-generation-writer-compatibility-2026-12-20` (`88b2f00`). The bounded live transaction now exercises immutable event keys and generation-scoped resume directly in tests, including an EOF replan on same-size replacement, protected/purged range isolation, same-generation alias deduplication and restart during pending proc in the new namespace. The fixture persisted both complete fights (750 damage, 12 outgoing events, two procs, DoTs, loot, XP and CH calls) with zero cursor/key disagreements. Production selection remains disabled at compile time until the historical consumers and rebuild policies support the same namespace. Full validation: 294 Rust, 228 frontend, formatting, strict Clippy, production TypeScript and standalone build at 17:30 Mountain time.
+
+Matched 210,000-line live / 100,000-line history mixed-writer benchmark:
+
+| Metric | Legacy control | Canonical live writer + historical shadow |
+|---|---:|---:|
+| Wall throughput (lines/sec) | 5,001.08 | 5,001.37 |
+| Service throughput (lines/sec) | 7,282.90 | 7,189.20 |
+| Append p95 | 53.8 ms | 55.6 ms |
+| Append p99 | 81.1 ms | 75.3 ms |
+| Interactive writer wait p95 | 25.2 ms | 22.3 ms |
+| Max writer hold | 53.5 ms | 69.1 ms |
+
+All exact persisted oracles passed in both modes with zero final backlog or duplicate events. The enabled live generation cursor was 14,190,000 bytes and the shadow history cursor 5,700,000 bytes with no disagreements. No sustained throughput regression at the tested offered rate; service throughput was 1.3% lower and the longest writer hold increased within the 75 ms target. [Raw paired measurements](live-generation-writer-benchmark-2026-12-20.json). This is not a claim of zero overhead, full historical writer readiness, or approval to activate against the primary database.

@@ -3339,6 +3339,8 @@ fn process_log_batch(
     shadow: bool,
 ) -> Result<LiveChangeSet, String> {
     let batch_started = Instant::now();
+    let generation_writer = super::log_source_identity::generation_writer_enabled();
+    let shadow = shadow || generation_writer;
     let mut file = File::open(path).map_err(|error| error.to_string())?;
     let size = file.metadata().map_err(|error| error.to_string())?.len();
     let offset = offsets.entry(path.to_owned()).or_insert(size);
@@ -3347,7 +3349,14 @@ fn process_log_batch(
     }
     if size == *offset {
         if shadow {
-            observe_idle_shadow(database, path, &mut file, size, *offset)?;
+            let canonical = observe_idle_shadow(database, path, &mut file, size, *offset)?;
+            if generation_writer && canonical != *offset {
+                *offset = canonical;
+                return Ok(LiveChangeSet {
+                    backlog: canonical < size,
+                    ..Default::default()
+                });
+            }
         }
         return Ok(LiveChangeSet::default());
     }
@@ -3389,13 +3398,20 @@ fn process_log_batch(
     }
     if bytes.is_empty() && oversized == 0 {
         if shadow {
-            observe_idle_shadow(
+            let canonical = observe_idle_shadow(
                 database,
                 path,
                 reader.get_mut().get_mut(),
                 size,
                 line_offset,
             )?;
+            if generation_writer && canonical != line_offset {
+                *offset = canonical;
+                return Ok(LiveChangeSet {
+                    backlog: canonical < size,
+                    ..Default::default()
+                });
+            }
         }
         return Ok(LiveChangeSet::default());
     }
@@ -3422,17 +3438,33 @@ fn process_log_batch(
     let transaction = connection
         .transaction()
         .map_err(|error| error.to_string())?;
-    let source_file = path.display().to_string();
+    let physical_path = path.display().to_string();
     let shadow_observation = if shadow {
-        let observation = super::log_source_identity::observe(
+        let observation = super::log_source_identity::observe_with_mode(
             &transaction,
             reader.get_mut().get_mut(),
-            &source_file,
+            &physical_path,
             &character,
             size,
             line_offset,
+            generation_writer,
         )?;
-        if observation.agrees(line_offset) {
+        if generation_writer && observation.offset != line_offset {
+            // The buffered bytes belong to a different offset space. Persist
+            // only the generation observation and retry from its own cursor.
+            // No event, attribution state or durable cursor was advanced.
+            let canonical = observation.offset;
+            transaction.commit().map_err(|e| e.to_string())?;
+            *offset = canonical;
+            return Ok(LiveChangeSet {
+                backlog: canonical < size,
+                ..Default::default()
+            });
+        }
+        if generation_writer || observation.agrees(line_offset) {
+            if generation_writer {
+                last_mob.remove(path);
+            }
             if let Some(tracker) = dot_tracker.as_deref_mut() {
                 tracker.restore_shadow_boundary(
                     observation.id,
@@ -3452,8 +3484,13 @@ fn process_log_batch(
     } else {
         None
     };
+    let source_file = shadow_observation
+        .as_ref()
+        .filter(|_| generation_writer)
+        .map(|observation| observation.event_key.as_str())
+        .unwrap_or(&physical_path);
     let purged_ranges =
-        load_suppressed_combat_ranges(&transaction, &source_file, line_offset as i64)?;
+        load_suppressed_combat_ranges(&transaction, source_file, line_offset as i64)?;
     let live_weapon_loadout_id = transaction
         .query_row(
             "SELECT id FROM character_weapon_loadouts
@@ -3517,7 +3554,7 @@ fn process_log_batch(
             apply_event(
                 &transaction,
                 path,
-                &source_file,
+                source_file,
                 &character,
                 line_offset as i64,
                 line,
@@ -3543,7 +3580,7 @@ fn process_log_batch(
                 let dot_started = metrics.as_ref().map(|_| Instant::now());
                 let dot_changed = tracker.process_envelope(
                     &transaction,
-                    &source_file,
+                    source_file,
                     line_offset as i64,
                     envelope,
                     &character,
@@ -3563,14 +3600,14 @@ fn process_log_batch(
     if read_limited {
         changes.backlog = true;
     }
-    if let Some(observation) = shadow_observation {
+    if let Some(observation) = &shadow_observation {
         let state = dot_tracker
             .map(|tracker| tracker.save_shadow_boundary(observation.id, line_offset))
             .transpose()?
             .flatten();
         super::log_source_identity::commit_boundary(
             &transaction,
-            &observation,
+            observation,
             reader.get_mut().get_mut(),
             line_offset,
             bytes
@@ -3588,7 +3625,7 @@ fn process_log_batch(
          VALUES(?,?,?,CURRENT_TIMESTAMP)
          ON CONFLICT(source_file) DO UPDATE SET
              byte_offset=excluded.byte_offset,file_size=excluded.file_size,updated_at=CURRENT_TIMESTAMP",
-        params![source_file,line_offset as i64,size as i64],
+        params![physical_path,line_offset as i64,size as i64],
     ).map_err(|error|error.to_string())?;
     transaction
         .execute(
@@ -3597,7 +3634,7 @@ fn process_log_batch(
                 ('active_log_offset',?2),
                 ('last_log_read_at',CURRENT_TIMESTAMP)
              ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            params![source_file, line_offset.to_string()],
+            params![physical_path, line_offset.to_string()],
         )
         .map_err(|error| error.to_string())?;
     let commit_started = metrics.as_ref().map(|_| Instant::now());
@@ -3634,19 +3671,21 @@ fn observe_idle_shadow(
     file: &mut File,
     size: u64,
     legacy_offset: u64,
-) -> Result<(), String> {
+) -> Result<u64, String> {
     let _guard = database.writer_guard();
     let mut connection = database.connect().map_err(|e| e.to_string())?;
     let transaction = connection.transaction().map_err(|e| e.to_string())?;
-    super::log_source_identity::observe(
+    let observation = super::log_source_identity::observe_with_mode(
         &transaction,
         file,
         &path.display().to_string(),
         &character_from_log(path).unwrap_or_else(|| "Unknown".into()),
         size,
         legacy_offset,
+        super::log_source_identity::generation_writer_enabled(),
     )?;
-    transaction.commit().map_err(|e| e.to_string())
+    transaction.commit().map_err(|e| e.to_string())?;
+    Ok(observation.offset)
 }
 
 fn offset_in_ranges(ranges: &[(i64, i64)], offset: i64) -> bool {

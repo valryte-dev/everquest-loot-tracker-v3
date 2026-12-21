@@ -24,6 +24,34 @@ pub(super) fn enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var("ELT_LOG_SOURCE_SHADOW").as_deref() == Ok("1"))
 }
 
+// The canonical writer is intentionally restricted to disposable fixtures
+// until every historical consumer and the database cutover gate are ready.
+pub(super) fn generation_writer_enabled() -> bool {
+    #[cfg(test)]
+    {
+        TEST_WRITER.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+#[cfg(test)]
+thread_local! { static TEST_WRITER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+
+#[cfg(test)]
+pub(super) fn with_generation_writer_for_test<T>(action: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_WRITER.with(|cell| cell.set(self.0));
+        }
+    }
+    let _restore = Restore(TEST_WRITER.with(|cell| cell.replace(true)));
+    action()
+}
+
 #[cfg(test)]
 thread_local! { static TEST_ENABLED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) }; }
 
@@ -99,6 +127,7 @@ pub(super) fn checkpoint(file: &mut File, offset: u64) -> io::Result<(Vec<u8>, V
 pub(super) struct Observation {
     pub id: i64,
     pub offset: u64,
+    pub event_key: String,
     pub boundary_state: Option<String>,
     pub last_mob: Option<String>,
     prefix: Vec<u8>,
@@ -281,6 +310,7 @@ fn bootstrap_offset(
 
 /// Inspect the already opened handle. A first legacy cursor is an explicitly
 /// unverified bootstrap; subsequent observations must match the generation.
+#[cfg(test)]
 pub(super) fn observe(
     connection: &Connection,
     file: &mut File,
@@ -288,6 +318,26 @@ pub(super) fn observe(
     character: &str,
     size: u64,
     legacy_offset: u64,
+) -> Result<Observation, String> {
+    observe_with_mode(
+        connection,
+        file,
+        path,
+        character,
+        size,
+        legacy_offset,
+        false,
+    )
+}
+
+pub(super) fn observe_with_mode(
+    connection: &Connection,
+    file: &mut File,
+    path: &str,
+    character: &str,
+    size: u64,
+    legacy_offset: u64,
+    generation_writer: bool,
 ) -> Result<Observation, String> {
     let generation = resolve_generation(connection, file, path, character, size)?;
     let (offset, prefix) = if generation.live_initialized {
@@ -311,18 +361,20 @@ pub(super) fn observe(
             .map_err(|e| e.to_string())?;
         (initial, prefix)
     };
+    let key_agrees = generation.event_key.as_deref() == Some(path);
     let observation = Observation {
         id: generation.id,
         offset,
+        event_key: generation.event_key.ok_or("missing generation event key")?,
         boundary_state: generation.boundary_state,
         last_mob: generation.last_mob,
         prefix,
-        key_agrees: generation.event_key.as_deref() == Some(path),
+        key_agrees,
     };
-    if !observation.key_agrees {
+    if !generation_writer && !observation.key_agrees {
         record_key_mismatch(connection, observation.id)?;
     }
-    if !observation.agrees(legacy_offset) {
+    if !generation_writer && !observation.agrees(legacy_offset) {
         // Record disagreement without attempting to advance the new offset
         // using data written under the old source identity.
         connection

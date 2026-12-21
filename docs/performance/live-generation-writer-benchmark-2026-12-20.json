@@ -1,0 +1,388 @@
+{
+  "measuredDate": "2026-12-20",
+  "scope": "Disposable release-profile paired 210,000 live lines at 5,000/sec, 100,000 historical zone messages and interactive writes. Generation writer fixture uses live canonical keys; history remains shadow. No main database or UI.",
+  "runs": [
+    {
+      "batchAvailableToCommitP95Ms": 53.7822,
+      "batchAvailableToCommitP99Ms": 81.0577,
+      "batchRounds": 10,
+      "committedOffset": 14190000,
+      "competingWriters": true,
+      "damage": 3750000,
+      "databaseBytes": 126836736,
+      "dots": 10000,
+      "duplicateDamageOffsets": 0,
+      "encounters": 10000,
+      "envelopeLinesPerSecond": 4928883.255879453,
+      "exportNotificationSeen": false,
+      "fileBytes": 14190000,
+      "healCalls": 10000,
+      "historicalRecords": 100000,
+      "incoming": 170000,
+      "independentProducer": true,
+      "interactiveWriterWaitP95Ms": 25.1724,
+      "interactiveWrites": 245,
+      "lines": 210000,
+      "loot": 10000,
+      "lootMembershipRows": 20000,
+      "metricsAfter": {
+        "applyUs": 5432800,
+        "bytesRead": 14190000,
+        "commitUs": 4305351,
+        "committedBatches": 995,
+        "committedBytes": 14190000,
+        "committedRowChanges": 613984,
+        "completeLines": 210000,
+        "connections": 995,
+        "dotUs": 4809826,
+        "failedBatches": 0,
+        "ignoredLines": 40000,
+        "lastBacklogBytes": 0,
+        "lastBatchLines": 210,
+        "lastCommittedOffset": 14190000,
+        "lastFileSize": 14190000,
+        "malformedLines": 10000,
+        "maxTransactionUs": 45214,
+        "maxWriterHoldUs": 53466,
+        "notifications": 0,
+        "notificationsQueueFull": 0,
+        "parseUs": 964311,
+        "readUs": 26171,
+        "recognizedLines": 160000,
+        "transactionHistogram": {
+          "counts": [
+            0,
+            0,
+            0,
+            0,
+            977,
+            18,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "samples": 995
+        },
+        "transactionUs": 16560163,
+        "writerHoldUs": 18882880,
+        "writerWaitHistogram": {
+          "counts": [
+            890,
+            9,
+            20,
+            17,
+            56,
+            3,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "samples": 995
+        },
+        "writerWaitUs": 1132404
+      },
+      "metricsBefore": {
+        "applyUs": 0,
+        "bytesRead": 0,
+        "commitUs": 0,
+        "committedBatches": 0,
+        "committedBytes": 0,
+        "committedRowChanges": 0,
+        "completeLines": 0,
+        "connections": 0,
+        "dotUs": 0,
+        "failedBatches": 0,
+        "ignoredLines": 0,
+        "lastBacklogBytes": 0,
+        "lastBatchLines": 0,
+        "lastCommittedOffset": 0,
+        "lastFileSize": 0,
+        "malformedLines": 0,
+        "maxTransactionUs": 0,
+        "maxWriterHoldUs": 0,
+        "notifications": 0,
+        "notificationsQueueFull": 0,
+        "parseUs": 0,
+        "readUs": 0,
+        "recognizedLines": 0,
+        "transactionHistogram": {
+          "counts": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "samples": 0
+        },
+        "transactionUs": 0,
+        "writerHoldUs": 0,
+        "writerWaitHistogram": {
+          "counts": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "samples": 0
+        },
+        "writerWaitUs": 0
+      },
+      "offeredLinesPerSecond": 5000,
+      "outgoingRows": 60000,
+      "parserLinesPerSecond": 512350.07660853525,
+      "peakObservedBacklogBytes": 28380,
+      "procs": 10000,
+      "profile": "release",
+      "queryPlans": {
+        "activeEncounter": [
+          "SEARCH damage_encounters USING INDEX idx_damage_encounters_live_lookup (source_file=? AND character_name=? AND mob_name=?)"
+        ],
+        "dueDots": [
+          "SEARCH dot_applications USING INDEX idx_dot_applications_live_status (status=?)"
+        ],
+        "finishTarget": [
+          "SEARCH dot_applications USING INDEX idx_dot_applications_live_target (source_file=? AND target_name=? AND source_offset<?)"
+        ],
+        "localSpellAttribution": [
+          "SEARCH combat_spell_activity USING INDEX idx_combat_spell_activity_live_attribution (source_file=? AND target_name=? AND caster_name=? AND happened_at>? AND happened_at<?)"
+        ],
+        "procDotLookup": [
+          "SCAN CONSTANT ROW",
+          "SCALAR SUBQUERY 1",
+          "SEARCH proc_occurrences USING COVERING INDEX idx_proc_occurrences_dot_application (dot_application_id=?)"
+        ]
+      },
+      "realNotifications": false,
+      "recognized": 160000,
+      "rounds": 10000,
+      "serviceLinesPerSecond": 7282.897476484694,
+      "sourceShadow": {
+        "enabled": false,
+        "generationWriter": false,
+        "generations": 0,
+        "keyMismatches": 0,
+        "mismatches": 0,
+        "offset": 0,
+        "scannerCursors": 0,
+        "scannerMismatches": 0,
+        "scannerOffset": 0
+      },
+      "timerTriggers": 10000,
+      "wallLinesPerSecond": 5001.0826391326555,
+      "xp": 10000
+    },
+    {
+      "batchAvailableToCommitP95Ms": 55.550399999999996,
+      "batchAvailableToCommitP99Ms": 75.33869999999999,
+      "batchRounds": 10,
+      "committedOffset": 14190000,
+      "competingWriters": true,
+      "damage": 3750000,
+      "databaseBytes": 126369792,
+      "dots": 10000,
+      "duplicateDamageOffsets": 0,
+      "encounters": 10000,
+      "envelopeLinesPerSecond": 5836510.989316405,
+      "exportNotificationSeen": false,
+      "fileBytes": 14190000,
+      "healCalls": 10000,
+      "historicalRecords": 100000,
+      "incoming": 170000,
+      "independentProducer": true,
+      "interactiveWriterWaitP95Ms": 22.3475,
+      "interactiveWrites": 246,
+      "lines": 210000,
+      "loot": 10000,
+      "lootMembershipRows": 20000,
+      "metricsAfter": {
+        "applyUs": 5429787,
+        "bytesRead": 14190000,
+        "commitUs": 4343143,
+        "committedBatches": 997,
+        "committedBytes": 14190000,
+        "committedRowChanges": 614995,
+        "completeLines": 210000,
+        "connections": 997,
+        "dotUs": 4889556,
+        "failedBatches": 0,
+        "ignoredLines": 40000,
+        "lastBacklogBytes": 0,
+        "lastBatchLines": 210,
+        "lastCommittedOffset": 14190000,
+        "lastFileSize": 14190000,
+        "malformedLines": 10000,
+        "maxTransactionUs": 50203,
+        "maxWriterHoldUs": 69064,
+        "notifications": 0,
+        "notificationsQueueFull": 0,
+        "parseUs": 979221,
+        "readUs": 26265,
+        "recognizedLines": 160000,
+        "transactionHistogram": {
+          "counts": [
+            0,
+            0,
+            0,
+            0,
+            980,
+            16,
+            1,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "samples": 997
+        },
+        "transactionUs": 16800164,
+        "writerHoldUs": 19101198,
+        "writerWaitHistogram": {
+          "counts": [
+            882,
+            7,
+            23,
+            13,
+            67,
+            5,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "samples": 997
+        },
+        "writerWaitUs": 1301856
+      },
+      "metricsBefore": {
+        "applyUs": 0,
+        "bytesRead": 0,
+        "commitUs": 0,
+        "committedBatches": 0,
+        "committedBytes": 0,
+        "committedRowChanges": 0,
+        "completeLines": 0,
+        "connections": 0,
+        "dotUs": 0,
+        "failedBatches": 0,
+        "ignoredLines": 0,
+        "lastBacklogBytes": 0,
+        "lastBatchLines": 0,
+        "lastCommittedOffset": 0,
+        "lastFileSize": 0,
+        "malformedLines": 0,
+        "maxTransactionUs": 0,
+        "maxWriterHoldUs": 0,
+        "notifications": 0,
+        "notificationsQueueFull": 0,
+        "parseUs": 0,
+        "readUs": 0,
+        "recognizedLines": 0,
+        "transactionHistogram": {
+          "counts": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "samples": 0
+        },
+        "transactionUs": 0,
+        "writerHoldUs": 0,
+        "writerWaitHistogram": {
+          "counts": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "samples": 0
+        },
+        "writerWaitUs": 0
+      },
+      "offeredLinesPerSecond": 5000,
+      "outgoingRows": 60000,
+      "parserLinesPerSecond": 513760.9651268843,
+      "peakObservedBacklogBytes": 28380,
+      "procs": 10000,
+      "profile": "release",
+      "queryPlans": {
+        "activeEncounter": [
+          "SEARCH damage_encounters USING INDEX idx_damage_encounters_live_lookup (source_file=? AND character_name=? AND mob_name=?)"
+        ],
+        "dueDots": [
+          "SEARCH dot_applications USING INDEX idx_dot_applications_live_status (status=?)"
+        ],
+        "finishTarget": [
+          "SEARCH dot_applications USING INDEX idx_dot_applications_live_target (source_file=? AND target_name=? AND source_offset<?)"
+        ],
+        "localSpellAttribution": [
+          "SEARCH combat_spell_activity USING INDEX idx_combat_spell_activity_live_attribution (source_file=? AND target_name=? AND caster_name=? AND happened_at>? AND happened_at<?)"
+        ],
+        "procDotLookup": [
+          "SCAN CONSTANT ROW",
+          "SCALAR SUBQUERY 1",
+          "SEARCH proc_occurrences USING COVERING INDEX idx_proc_occurrences_dot_application (dot_application_id=?)"
+        ]
+      },
+      "realNotifications": false,
+      "recognized": 160000,
+      "rounds": 10000,
+      "serviceLinesPerSecond": 7189.20181886806,
+      "sourceShadow": {
+        "enabled": true,
+        "generationWriter": true,
+        "generations": 2,
+        "keyMismatches": 0,
+        "mismatches": 0,
+        "offset": 14190000,
+        "scannerCursors": 1,
+        "scannerMismatches": 0,
+        "scannerOffset": 5700000
+      },
+      "timerTriggers": 10000,
+      "wallLinesPerSecond": 5001.368493500024,
+      "xp": 10000
+    }
+  ]
+}
