@@ -339,3 +339,33 @@ Schema-67 full validation at 20:00:46: 304 Rust tests (eight opt-in ignored), 23
 Next: evaluate connection reuse only in isolated fixtures, because the existing restore/restart workflow must be coordinated before a long-lived production writer can be enabled. The expanded raid fixture will also include old history and a compact-only subscriber. A Windows-only overnight harness has a fixed disk-space reserve, user-selected temporary volume and explicit full-duration flag, but the 24-hour run remains pending the storage/time decision. Real visible WebView frame timing, production canonical activation, coordinated offline restore, and cross-platform CI remain open. No production database or retention changes and no publish.
 
 Final unit/contract validation after adding the cached full-to-shell projection and guarded endurance harness: 305 Rust tests (eight opt-in ignored), 232 frontend tests, formatting, strict Clippy and production TypeScript passed at 20:14:09. The projection preserves the exact compact fight fields and leaves the cached full result intact. The endurance storage arithmetic test covers the full 86,400,006-line workload. The new large-history raid fixture is still being measured; the standalone rebuild and further copied-fixture performance comparisons follow.
+
+### Large-history raid chart gate
+
+The new fixture prefilled 100,000 closed encounters and 600,000 outgoing historical events on a separate source, then ingested the same 136,000 live raid hits from 200 fighters, including a 100,000-hit burst offered at 20,000/sec. Each final database was approximately 340 MB. All runs kept the 600,000 historical events and exact 6.8 million active-fight damage, all fighter rows and cumulative chart oracles, with zero backlog on completion.
+
+| Concurrent reader | Drain time | Meter / momentum / global p95 |
+|---|---:|---:|
+| None | 12.44 s | — |
+| Full meter, momentum, global | 12.22 s | 50.0 / 95.8 / 254.0 ms |
+| Compact shell only | 12.74 s | — / — / 150.0 ms |
+
+No significant drain-time penalty was observed for chart polling relative to this same-history control. The compact global read p95 was approximately 41% lower than the full global p95 during the burst. Six alternating reads after drain, however, had similar compact/full medians around 140 ms; the 12-second recent window was already aging and shared encounter reads dominate that scenario. This is a backend burst/drain measurement, not sustained 20,000/sec or actual WebView responsiveness. Retain both the prior smaller-fixture slower chart runs and this same-history comparison. [Raw large-history results](raid-large-history-2026-12-20.json).
+
+### Matched connection and persistent-mode experiments
+
+Five same-binary 210,000-line runs at 5,000 offered lines/sec, with 100,000 history messages and competing interactive writes. Fresh connections represent the normal app. The idle handle and reusable writer, and both persistent canonical-mode cases, are fixture-only. All five passed the exact counts (10,000 encounters, 60,000 outgoing events, 3,750,000 damage, all other mixed feature oracles and zero duplicate offsets/backlog). Canonical mode in both runs retained the precise 14,190,000-byte live cursor and 5,700,000-byte historical cursor, two generations and no key/cursor disagreements.
+
+| Mode | Offered wall lines/s | Measured transaction service lines/s | Append p95 / p99 | Connection close total | Longest hold (includes close) |
+|---|---:|---:|---:|---:|---:|
+| Legacy, fresh | 4,995.2 | 5,222.3 | 114.1 / 135.1 ms | 10.636 s | 109.8 ms |
+| Legacy, idle handle | 4,999.7 | 7,234.9 | 44.7 / 48.9 ms | 0.589 s | 104.3 ms |
+| Legacy, reused writer | 5,001.9 | 8,599.4 | 39.5 / 42.5 ms | <0.001 s | 47.5 ms |
+| Canonical, fresh | 4,996.8 | 5,166.7 | 109.5 / 122.6 ms | 10.619 s | 109.6 ms |
+| Canonical, reused writer | 5,001.5 | 8,623.3 | 39.4 / 41.6 ms | <0.001 s | 50.3 ms |
+
+The idle-handle experiment isolates a large last-handle close cost. Reuse further improves measured service capacity by about 65% over fresh legacy connections and cuts p95 by about 65%. The canonical reused fixture is comparable to the legacy reused fixture; a single short pair is not a guarantee of equivalent sustained performance. The existing legacy online restore does not yet quiesce all writer handles or restart in-memory cursors, so **do not enable connection reuse or canonical mode in the installed app** until an offline restore workflow and rollback are verified. [Raw five-run results](connection-mode-benchmark-2026-12-20.json).
+
+The guarded endurance option was smoke-tested on the temporary volume with 2,100 offered lines, 100,000 historical messages and exact mixed oracles. The disk check permitted the unique disposable path at approximately 45.25 GB free, as expected for the small test; the full 86.4-million-line test estimates 63.48 GB free including reserve and is deliberately not launched on C:. This smoke run is a storage/lifecycle check, not a duration acceptance test. The user-selected storage/time and restore behavior decisions are the next required inputs, in addition to the visible raid telemetry from the local build.
+
+Final standalone Windows build passed at 20:26:52 Mountain time (32,057,856 bytes), with the already-verified 305 Rust and 232 frontend tests, strict Clippy, formatting and production TypeScript. Artifact: `target-background-xp-context/release/everquest-loot-tracker.exe`. Schema 67, production legacy writer, new range indexes, compact shell projection and diagnostic coverage audit; canonical mode and persistent/idle writer experiments remain disabled in production. The 24-hour endurance run has not been started. The build was not launched against the user's database, pushed or publicly released. This is a verified local checkpoint, not completion of every production activation gate.
