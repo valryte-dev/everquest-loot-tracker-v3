@@ -11,6 +11,7 @@ The command returns immediately with a process ID plus temporary stdout, stderr,
 ## Modes
 
 - `Frontend`: frontend tests followed by the TypeScript/Vite production build.
+- `Rust`: focused Rust library tests; use `-TestPath` with a test-name substring, or omit it for the library suite.
 - `Full`: frontend validation, Rust formatting, Rust tests, and strict Clippy.
 - `Standalone`: the Tauri standalone executable build only.
 - `All`: the full validation suite followed by the standalone build.
@@ -58,3 +59,16 @@ Optional inherited environment variables: `ELT_BENCH_ROUNDS` (default 300 encoun
 For a specific opt-in ingestion regression, pass its complete Rust test name with `-TestPath` in `IngestionBenchmark` mode. The two source-generation and restart oracles are intentionally ignored in regular runs until the [source identity change](performance/source-identity-design.md) is implemented; their expected results must not be weakened to match current failure behavior.
 
 Set `ELT_LOG_SOURCE_SHADOW=1` to exercise the additive live source-generation cursor and attribution checkpoint in the same production ingestion benchmark. Leave it unset or `0` for the legacy control run. The experimental path keeps legacy event keys and does not fix their reused-offset collision; normal append and restart parity are tested separately. Compare paired runs before any default activation.
+
+Raid chart checks (run sequentially, not concurrently):
+
+```powershell
+.\scripts\start-background-validation.cmd -Mode IngestionBenchmark -TestPath application::damage_meter::tests::raid_chart_read_benchmark -TargetDir target-background-xp-context
+.\scripts\start-background-validation.cmd -Mode IngestionBenchmark -TestPath application::runtime::ingestion_benchmark::raid_live_burst_with_chart_reads -TargetDir target-background-xp-context
+```
+
+The first compares exact chart and recent-DPS results and read timing on a disposable 300,002-event, 200-fighter encounter (`RAID_CHART_BENCHMARK_JSON`). The second compares an offered 20,000-lines/sec real-log burst from an independent producer with and without concurrent production meter, momentum and global-combat requests (`RAID_LIVE_BURST_JSON`). It verifies the same persisted fighter and damage totals with zero remaining bytes. These tests are backend/read-model measurements, not WebView frame-time or GPU benchmarks; real desktop UI measurements remain an acceptance gate.
+
+Set `ELT_BENCH_GENERATION_WRITER=1` for the raid burst test to exercise the isolated canonical cursor path. The ordinary mixed ingestion benchmark accepts `ELT_BENCH_DISABLE_METER_SPELL_INDEX=1` to remove only the schema-65 index from its newly created disposable control database; never use this flag to change a production database. Compare with the same fixture and index enabled to isolate the write cost.
+
+For a real desktop raid, enable telemetry on the System page and leave the live Damage page or meter visible. The diagnostic copy includes the last visible combat frame-gap histogram summary for each view (p95 upper bound, max, gaps over 50 ms, supported browser long-task count), plus backend ingest rate, backlog and writer latency. The frame sampler is disabled when telemetry is off; it measures browser scheduling/rendering, not GPU utilization. Copy the summary after the fight, before beginning a different telemetry session.

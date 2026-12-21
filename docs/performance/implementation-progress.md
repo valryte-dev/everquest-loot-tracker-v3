@@ -239,3 +239,55 @@ The canonical fixture mode now persists only `log_sources.live_offset` and the a
 The same fixture matched every persisted event count, zero loss or duplicate offsets, no physical live cursor writes in canonical mode, exact generation progress and diagnostic offset. Compared with the previous canonical pair, this reduces p95 from 57–61 ms to 51.3 ms and service overhead versus the same-binary control from roughly 2.6% to 1.0%. A small measured p95/p99 penalty remains; a single improved pair is not proof of equivalent tail latency. [Raw results](single-generation-cursor-benchmark-2026-12-20.json). The production switch stays closed under the user's performance condition. Next steps: persistent database-scoped compatibility mode and coordinated restore, preflight of existing generation ownership, longer repeated mixed-load runs and a representative actual raid/UI test before activation. No remote push, public release, retention changes or primary database writes authorized or performed.
 
 Final full validation including the copied-database recovery test: 296 Rust tests (five opt-in ignored), 228 frontend tests, strict Clippy, formatting, production TypeScript and standalone Windows build all passed at 18:07:22 Mountain time. Both copied and original fixture databases passed `integrity_check` and `foreign_key_check`. Local verified checkpoint: `canonical-generation-cursor-verified-2026-12-20`. The executable retains legacy production ingestion; it is not the final activation-ready compatibility build.
+
+## Raid-sized damage charts and live read-model gate
+
+The user's follow-up requires responsive damage charts as well as parser throughput during bursts. Checkpoint `pre-raid-chart-read-optimization-2026-12-20` / `a0ea971`. The requirement is now permanent in `docs/architecture-rules.md`: run chart/status reads concurrently with a raid-sized production-parser burst, keep exact damage/source calculations, and measure real desktop responsiveness before approving the full performance plan.
+
+- The live six-fighter meter seeks the existing `(encounter_id, attacker_name, happened_at)` index for selected names (including the old NULL-attacker fallback). It returns at most 90 sampled cumulative points with exact endpoints and 150 seconds of unsampled rolling-window input (at most 900 fighter/second rows); individual event history and all participant rows remain available. The group/personal momentum reader aggregates directly to per-second group and observer damage instead of shipping per-fighter buckets. Recent 12-second DPS seeks the encounter/time index and retains the date-conversion predicate for old timestamps.
+- Schema 65 adds a narrowly filtered, covering direct-spell candidate index. Only explicit-looking spell records produce index entries; ordinary melee, inferred DoT ticks and synthetic procs do not. The exact proc-occurrence link still excludes reclassified direct damage. No event table, attribution logic, retention policy or chart calculation is replaced.
+- The global combat snapshot runs on a blocking worker, uses a shared coalesced cache across windows, and reads a consistent committed transaction. It scans distinct weapon loadouts once and incoming aggregate rows once rather than repeating the same reads. A time-dependent 12s DPS cache expires while the displayed active value can decay, including when no new revision arrives.
+- Frontend: the sampled cumulative chart is memoized separately from clock-driven rolling DPS; raid bar fill transitions are disabled at 40 or more fighters while all rows, colors, DPS, damage, source counts and tooltips remain visible. Ultra-compact rows also use browser content visibility. Stable archive rows/callbacks and unchanged CH arrays avoid unnecessary table/chain renders. Old completed history imports no longer create live fight cards simply because they appeared in a fresh page snapshot.
+- The opt-in System ingestion telemetry also captures visible combat WebView frame-gap histograms, max gaps and supported long-task observations for the Damage page, full meter and current-fight popout. It has no per-frame React state, keeps fixed-size aggregate metrics, pauses on invisible documents and writes only occasional session diagnostic summaries. The Copy summary action includes the latest samples for real raid follow-up. Backend fixtures cannot prove GPU, actual desktop frame cadence or user-interaction responsiveness.
+
+### Chart read benchmark
+
+Disposable 200-fighter, 300,002-event encounter (1,200 seconds plus a dense 30-second burst). Seven paired old/new reads reconciled exact sampled cumulative values, recent windows, selected fighter identities, direct spell totals and group/personal momentum. Measured median latencies:
+
+| Read | Original | Optimized + spell index |
+|---|---:|---:|
+| Full meter | 160.6 ms | 21.5 ms |
+| Group/personal momentum | 38.0 ms | 12.2 ms |
+| Recent fighter DPS | 73.0 ms | 19.7 ms |
+
+Wire payload: previous 7,200 timeline rows; new 90 cumulative + 900 rolling rows. Previous 7,200 momentum rows; new 36 group/personal rows. [Raw read measurements](raid-chart-read-benchmark-2026-12-20.json). The read-only optimization before the index already reduced the meter median to 111.1 ms; the candidate-only index eliminated the remaining full-fight spell scan.
+
+### Concurrent 200-fighter burst
+
+Actual production log formatter/parser/DoT tracker and bounded transactions on disposable databases. 36,000 prefill damage events and five seconds offered at 20,000 lines/sec (100,000 additional hits). Paired runs with and without concurrent meter, momentum and global combat polling. The experimental canonical cursor was exercised in a separate pair. All runs persisted 136,000 hits, 200 fighters, 6,800,000 damage and zero final backlog; the chart's exact per-fighter cumulative oracle also passed.
+
+| Run | Drain without charts | Drain with charts | Meter / momentum / global p95 with charts |
+|---|---:|---:|---:|
+| Legacy 1 | 7.10 s | 6.75 s | 25.8 / 25.8 / 188.9 ms |
+| Legacy 2 | 7.28 s | 6.78 s | 43.0 / 34.8 / 166.6 ms |
+| Canonical fixture | 7.08 s | 6.73 s | 24.5 / 22.0 / 173.2 ms |
+
+Concurrent chart reads did not measurably reduce aggregate drain throughput in these short tests. However, occasional longest live batches were roughly 142–144 ms in the later chart-polling runs, and the global snapshot remains the slower query. These are measured outliers and further profiling targets, not proof of steady 20,000/sec with no lag. [Raw burst results](raid-live-burst-benchmark-2026-12-20.json). The canonical production switch remains gated: this is fixture-only source identity and does not resolve the prior mixed-load tail-latency, compatibility-mode or restore gates.
+
+The final canonical run with a coherent global read transaction again passed: without/with chart polling drained in 7.23/6.73 seconds, respectively; meter, momentum and global p95 were 25.4/53.2/166.6 ms with polling, and the maximum measured batch was 95.9 ms with charts. This confirms bounded read payload and exact persisted totals under concurrent load; actual WebView frame measurements are still required. The spell-index rebuild on the disposable 300,002-event fixture indexed 24,000 candidate records, used 600 KiB, and took 31.4 ms. This is a measured small-fixture migration cost, not a startup time guarantee for a multi-gigabyte production database.
+
+### Write overhead of the direct spell index
+
+Two paired schema-65 5,000-lines/sec mixed ingestion checks, each 210,000 live lines, 100,000 historical records and competing interactive writes. The control removes only the new index in a disposable fixture; no production tables are changed.
+
+| Metric | Index off 1 | Index on 1 | Index off 2 | Index on 2 |
+|---|---:|---:|---:|---:|
+| Wall lines/sec | 5,001.58 | 5,001.09 | 5,001.28 | 5,001.40 |
+| Service lines/sec | 7,210.27 | 7,181.01 | 7,210.01 | 7,177.63 |
+| Append p95 | 51.7 ms | 51.6 ms | 63.1 ms | 51.0 ms |
+| Append p99 | 80.9 ms | 97.8 ms | 84.4 ms | 82.4 ms |
+| Max writer hold | 55.3 ms | 51.9 ms | 50.7 ms | 51.5 ms |
+
+Exact event oracles passed in every case; no final backlog or duplicate offsets. The service difference is around 0.4–0.5% and offered throughput is unchanged, with one higher p99 that was not reproduced on the second indexed run. The chart read improvement is large (about 87% median meter query reduction), and the partial index avoids extra index entries for melee and synthesized damage. This supports retaining the read optimization while continuing longer stress and real-desktop validation. [Raw write-side results](raid-meter-index-ingestion-benchmark-2026-12-20.json).
+
+Final verified schema-65 build at 19:09:35 Mountain time: 298 Rust tests (seven opt-in ignored), 232 frontend tests, strict Clippy, formatting, production TypeScript and standalone Windows executable all passed. The migration replay test recreates the partial index on a populated disposable schema-64 fixture without changing the events. Checkpoint `raid-chart-performance-verified-2026-12-20`. Production source ingestion still uses the legacy writer; the new chart read model is available in the normal local build. No main database mutations, retention changes, remote push or public release were performed.

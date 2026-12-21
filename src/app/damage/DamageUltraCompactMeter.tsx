@@ -13,7 +13,7 @@ export function DamageUltraCompactMeter({row,durationSeconds,fighters}:{row:Dama
    <div className="meter-ultra-fight"><span className="meter-pulse"><i/>{row.outcome==="active"?"Live":"Recent"}</span><h2 title={row.mobName}>{row.mobName}</h2><small title={row.weapons.length?`Last known weapon snapshot: ${row.weapons.join(" / ")}`:"No weapon snapshot"}>{row.character} · {formatFighterDuration(duration)} · {fighters.length} fighter{fighters.length===1?"":"s"}</small></div>
    <div className="meter-ultra-group"><span><strong>{(row.totalDamage/duration).toFixed(1)}</strong><small>DPS</small></span><span><strong>{number(row.totalDamage)}</strong><small>DMG</small></span></div>
   </header>
-  <section className="meter-ultra-players" aria-label="Damage rankings">{fighters.map((fighter,index)=>{
+  <section className={"meter-ultra-players"+(fighters.length>=40?" is-raid-ranking":"")} aria-label="Damage rankings">{fighters.map((fighter,index)=>{
    const effects=fighter.effects,procDamage=effects.procDirectDamage+effects.procDotDamage;
    return <article key={fighter.name} className={fighter.mine?"is-me":""} style={{"--meter-color":damageBarColors[index%damageBarColors.length]} as CSSProperties}>
     <i style={{"--meter-fill":fighter.totalDamage/maxDamage} as CSSProperties} aria-hidden="true"/>

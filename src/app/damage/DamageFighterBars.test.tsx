@@ -39,4 +39,12 @@ describe("shared damage fighter bars",()=>{
   expect(html).toContain("SPELL 1");
   expect(html).toContain("ME");
  });
+ it("preserves every fighter in a 200-person raid while disabling fill transitions",()=>{
+  const fighters=Array.from({length:200},(_,index)=>({...fighter,name:`Fighter-${index}`,rank:index+1,mine:index===0,totalDamage:750-index}));
+  const html=renderToStaticMarkup(<DamageFighterBars fighters={fighters}/>);
+  expect(html).toContain("is-raid-ranking");
+  expect(html.match(/class="meter-rank"/g)).toHaveLength(200);
+  expect(html).toContain("Fighter-199");
+  expect(html.match(/12S DPS/g)).toHaveLength(200);
+ });
 });

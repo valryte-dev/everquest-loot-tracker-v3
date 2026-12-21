@@ -104,6 +104,8 @@ const LOG_EVENT_KEY_SHADOW_MIGRATION: &str =
     include_str!("../migrations/063_log_event_key_shadow.sql");
 const GENERATION_REPLAY_BOUNDARIES_MIGRATION: &str =
     include_str!("../migrations/064_generation_replay_boundaries.sql");
+const LIVE_METER_SPELL_INDEX_MIGRATION: &str =
+    include_str!("../migrations/065_live_meter_spell_index.sql");
 
 #[derive(Debug, Error)]
 pub enum DatabaseError {
@@ -451,6 +453,9 @@ impl Database {
         if schema_version < 64 {
             transaction.execute_batch(GENERATION_REPLAY_BOUNDARIES_MIGRATION)?;
         }
+        if schema_version < 65 {
+            transaction.execute_batch(LIVE_METER_SPELL_INDEX_MIGRATION)?;
+        }
         super::proc_catalog::reconcile(&transaction)?;
         super::quest_catalog::reconcile(&transaction)?;
         super::spell_research_catalog::reconcile(&transaction)?;
@@ -502,7 +507,7 @@ mod tests {
     fn live_combat_lookup_uses_the_partial_active_encounter_index() {
         let directory = tempfile::tempdir().unwrap();
         let database = Database::open(directory.path().join("loot-tracker.db")).unwrap();
-        assert_eq!(database.migrate().unwrap(), 64);
+        assert_eq!(database.migrate().unwrap(), 65);
         let connection = database.connect().unwrap();
         let plan = connection
             .prepare(
@@ -530,7 +535,7 @@ mod tests {
     fn live_spell_attribution_uses_the_large_database_index() {
         let directory = tempfile::tempdir().unwrap();
         let database = Database::open(directory.path().join("loot-tracker.db")).unwrap();
-        assert_eq!(database.migrate().unwrap(), 64);
+        assert_eq!(database.migrate().unwrap(), 65);
         let connection = database.connect().unwrap();
         let plan = connection
             .prepare(
@@ -569,7 +574,7 @@ mod tests {
         database.migrate().unwrap();
         let connection = database.connect().unwrap();
         // Model a populated schema-58 database in this disposable fixture.
-        connection.execute_batch("DROP TABLE log_source_damage_boundaries; DROP INDEX idx_damage_encounters_source_target_start; DROP TABLE log_source_event_keys; DROP TABLE log_source_scanner_cursors; DROP TABLE log_source_scan_state; DROP TABLE log_source_aliases; DROP TABLE log_sources; DROP INDEX idx_proc_occurrences_dot_application; DROP INDEX idx_dot_applications_live_target; DELETE FROM schema_migrations WHERE version>=59;
+        connection.execute_batch("DROP INDEX idx_damage_events_meter_direct_spell; DROP TABLE log_source_damage_boundaries; DROP INDEX idx_damage_encounters_source_target_start; DROP TABLE log_source_event_keys; DROP TABLE log_source_scanner_cursors; DROP TABLE log_source_scan_state; DROP TABLE log_source_aliases; DROP TABLE log_sources; DROP INDEX idx_proc_occurrences_dot_application; DROP INDEX idx_dot_applications_live_target; DELETE FROM schema_migrations WHERE version>=59;
             INSERT INTO damage_encounters(id,character_name,mob_name,started_at,last_damage_at,source_file,first_source_offset,last_source_offset) VALUES(1,'Tester','Target','2026-09-05 10:00:00','2026-09-05 10:00:00','fixture',0,1);
             INSERT INTO dot_applications(id,encounter_id,spell_name,target_name,landed_at,expires_at,damage_per_tick,total_ticks,source_file,source_offset) VALUES(1,1,'Dawncall','Target','2026-09-05 10:00:00','2026-09-05 10:00:36',125,6,'fixture',1);
             INSERT INTO proc_occurrences(encounter_id,dot_application_id,spell_name,target_name,caster_name,happened_at,source_file,landing_source_offset,attribution_source_offset) VALUES(1,1,'Dawncall','Target','Tester','2026-09-05 10:00:00','fixture',1,2);").unwrap();
@@ -582,8 +587,8 @@ mod tests {
         };
         assert!(plan(&connection).contains("SCAN proc_occurrences"));
         drop(connection);
-        assert_eq!(database.migrate().unwrap(), 64);
-        assert_eq!(database.migrate().unwrap(), 64);
+        assert_eq!(database.migrate().unwrap(), 65);
+        assert_eq!(database.migrate().unwrap(), 65);
         let connection = database.connect().unwrap();
         assert!(plan(&connection).contains("idx_proc_occurrences_dot_application"));
         assert_eq!(
@@ -604,7 +609,7 @@ mod tests {
         let database = Database::open(directory.path().join("loot-tracker.db")).unwrap();
         database.migrate().unwrap();
         let connection = database.connect().unwrap();
-        connection.execute_batch("DROP TABLE log_source_damage_boundaries; DROP INDEX idx_damage_encounters_source_target_start; DROP TABLE log_source_event_keys; DROP TABLE log_source_scanner_cursors; DROP TABLE log_source_scan_state; DROP TABLE log_source_aliases; DROP TABLE log_sources; DROP INDEX idx_dot_applications_live_target; DELETE FROM schema_migrations WHERE version>=60;
+        connection.execute_batch("DROP INDEX idx_damage_events_meter_direct_spell; DROP TABLE log_source_damage_boundaries; DROP INDEX idx_damage_encounters_source_target_start; DROP TABLE log_source_event_keys; DROP TABLE log_source_scanner_cursors; DROP TABLE log_source_scan_state; DROP TABLE log_source_aliases; DROP TABLE log_sources; DROP INDEX idx_dot_applications_live_target; DELETE FROM schema_migrations WHERE version>=60;
             INSERT INTO damage_encounters(id,character_name,mob_name,started_at,last_damage_at,source_file,first_source_offset,last_source_offset) VALUES(1,'Tester','Target','2026-09-05 10:00:00','2026-09-05 10:00:00','fixture',0,10);
             INSERT INTO dot_applications(id,encounter_id,spell_name,target_name,landed_at,expires_at,damage_per_tick,total_ticks,source_file,source_offset,status) VALUES
             (1,1,'Dawncall','Target','2026-09-05 10:00:00','2026-09-05 10:00:36',125,6,'fixture',1,'slain'),
@@ -626,8 +631,8 @@ mod tests {
         };
         assert!(plan(&connection).contains("sqlite_autoindex_dot_applications_1"));
         drop(connection);
-        assert_eq!(database.migrate().unwrap(), 64);
-        assert_eq!(database.migrate().unwrap(), 64);
+        assert_eq!(database.migrate().unwrap(), 65);
+        assert_eq!(database.migrate().unwrap(), 65);
         let connection = database.connect().unwrap();
         assert!(plan(&connection).contains("idx_dot_applications_live_target"));
         assert_eq!(
@@ -665,7 +670,7 @@ mod tests {
         original.migrate().unwrap();
         let original_connection = original.connect().unwrap();
         // Build a populated schema-62 fixture. Only disposable data is modified.
-        original_connection.execute_batch("DROP TABLE log_source_damage_boundaries; DROP INDEX idx_damage_encounters_source_target_start; DROP TABLE log_source_event_keys; DELETE FROM schema_migrations WHERE version>=63;
+        original_connection.execute_batch("DROP INDEX idx_damage_events_meter_direct_spell; DROP TABLE log_source_damage_boundaries; DROP INDEX idx_damage_encounters_source_target_start; DROP TABLE log_source_event_keys; DELETE FROM schema_migrations WHERE version>=63;
             INSERT INTO log_sources(id,physical_key,character_name,server_name,bootstrap_offset,live_offset,checkpoint) VALUES
               (1,'old','Tester','Green',0,50,X'00'),(2,'new','Tester','Green',0,60,X'11'),(3,'unique','Tester','Green',0,70,X'22');
             INSERT INTO log_source_aliases(source_id,path) VALUES(1,'shared.log'),(1,'shared.log.1'),(2,'shared.log'),(3,'unique.log');
@@ -683,8 +688,8 @@ mod tests {
         }
         drop(copy_connection);
         let copy = Database::open(&copy_path).unwrap();
-        assert_eq!(copy.migrate().unwrap(), 64);
-        assert_eq!(copy.migrate().unwrap(), 64);
+        assert_eq!(copy.migrate().unwrap(), 65);
+        assert_eq!(copy.migrate().unwrap(), 65);
         let connection = copy.connect().unwrap();
         assert_eq!(
             connection
@@ -762,8 +767,8 @@ mod tests {
     fn migration_is_additive_and_repeatable() {
         let directory = tempfile::tempdir().unwrap();
         let database = Database::open(directory.path().join("loot-tracker.db")).unwrap();
-        assert_eq!(database.migrate().unwrap(), 64);
-        assert_eq!(database.migrate().unwrap(), 64);
+        assert_eq!(database.migrate().unwrap(), 65);
+        assert_eq!(database.migrate().unwrap(), 65);
         let connection = database.connect().unwrap();
         for table in [
             "proc_occurrences",
@@ -799,7 +804,7 @@ mod tests {
     fn migrates_an_existing_schema_28_database_to_proc_metrics() {
         let directory = tempfile::tempdir().unwrap();
         let database = Database::open(directory.path().join("loot-tracker.db")).unwrap();
-        assert_eq!(database.migrate().unwrap(), 64);
+        assert_eq!(database.migrate().unwrap(), 65);
         {
             let connection = database.connect().unwrap();
             connection.execute(
@@ -831,7 +836,7 @@ mod tests {
                 .unwrap();
             assert_eq!(previous, 28);
         }
-        assert_eq!(database.migrate().unwrap(), 64);
+        assert_eq!(database.migrate().unwrap(), 65);
         let connection = database.connect().unwrap();
         let tables: i64 = connection
             .query_row(
@@ -861,7 +866,7 @@ mod tests {
     fn repairs_misordered_inferred_dot_event_timestamps() {
         let directory = tempfile::tempdir().unwrap();
         let database = Database::open(directory.path().join("loot-tracker.db")).unwrap();
-        assert_eq!(database.migrate().unwrap(), 64);
+        assert_eq!(database.migrate().unwrap(), 65);
         {
             let connection = database.connect().unwrap();
             connection.execute(
@@ -882,7 +887,7 @@ mod tests {
                 .execute("DELETE FROM schema_migrations WHERE version>=28", [])
                 .unwrap();
         }
-        assert_eq!(database.migrate().unwrap(), 64);
+        assert_eq!(database.migrate().unwrap(), 65);
         let connection = database.connect().unwrap();
         let repaired: (String, String) = connection.query_row(
             "SELECT happened_at,damage_type FROM damage_events WHERE source_file LIKE 'dot://%'",
@@ -900,7 +905,7 @@ mod tests {
     fn guild_only_cleric_calls_migration_removes_non_guild_rows() {
         let directory = tempfile::tempdir().unwrap();
         let database = Database::open(directory.path().join("loot-tracker.db")).unwrap();
-        assert_eq!(database.migrate().unwrap(), 64);
+        assert_eq!(database.migrate().unwrap(), 65);
         {
             let connection = database.connect().unwrap();
             connection
@@ -918,7 +923,7 @@ mod tests {
                 .unwrap();
         }
 
-        assert_eq!(database.migrate().unwrap(), 64);
+        assert_eq!(database.migrate().unwrap(), 65);
         let connection = database.connect().unwrap();
         let channels: Vec<String> = connection
             .prepare("SELECT channel FROM cleric_heal_calls ORDER BY id")
@@ -949,7 +954,7 @@ mod tests {
             connection.execute("INSERT INTO completed_split_items(item_name,value_pp,disposition) VALUES('Legacy sale',100,'sold')", []).unwrap();
             connection.execute("INSERT INTO completed_split_items(item_name,value_pp,disposition) VALUES('Legacy consumed',50,'consumed')", []).unwrap();
         }
-        assert_eq!(database.migrate().unwrap(), 64);
+        assert_eq!(database.migrate().unwrap(), 65);
         let connection = database.connect().unwrap();
         let sold: (String, Option<String>) = connection.query_row("SELECT payout_status,paid_at FROM completed_split_items WHERE item_name='Legacy sale'", [], |row| Ok((row.get(0)?,row.get(1)?))).unwrap();
         let consumed: (String, Option<String>) = connection.query_row("SELECT payout_status,paid_at FROM completed_split_items WHERE item_name='Legacy consumed'", [], |row| Ok((row.get(0)?,row.get(1)?))).unwrap();
@@ -981,7 +986,7 @@ mod tests {
             let item_id = connection.last_insert_rowid();
             connection.execute("INSERT INTO completed_split_members(completed_split_item_id,member_name) VALUES(?,'One'),(?,'Two')", [item_id,item_id]).unwrap();
         }
-        assert_eq!(database.migrate().unwrap(), 64);
+        assert_eq!(database.migrate().unwrap(), 65);
         let connection = database.connect().unwrap();
         let seeded: i64 = connection
             .query_row("SELECT COUNT(*) FROM completed_split_payouts", [], |row| {

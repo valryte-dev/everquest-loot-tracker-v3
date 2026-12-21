@@ -64,6 +64,8 @@ use crate::infrastructure::{
     spell_catalog::{SpellCatalog, SpellCatalogStatus, SpellInfo},
 };
 
+type GlobalCombatCache = Arc<Mutex<Option<(u64, Instant, Value)>>>;
+
 pub struct AppState {
     database: Database,
     database_path: PathBuf,
@@ -72,7 +74,7 @@ pub struct AppState {
     spell_catalog: SpellCatalog,
     revision: Arc<AtomicU64>,
     tasks: system_tasks::TaskRegistry,
-    global_combat_cache: Mutex<Option<(u64, Instant, Value)>>,
+    global_combat_cache: GlobalCombatCache,
 }
 
 #[derive(Debug, Serialize)]
@@ -104,7 +106,7 @@ impl AppState {
             spell_catalog,
             revision: Arc::new(AtomicU64::new(1)),
             tasks: system_tasks::TaskRegistry::default(),
-            global_combat_cache: Mutex::new(None),
+            global_combat_cache: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -619,7 +621,7 @@ pub async fn damage_meter_snapshot(
 pub async fn damage_momentum_snapshot(
     state: tauri::State<'_, AppState>,
     id: i64,
-) -> Result<Vec<damage_meter::MeterDamageBucket>, String> {
+) -> Result<Vec<damage_meter::MomentumDamageBucket>, String> {
     let database = state.database.clone();
     tauri::async_runtime::spawn_blocking(move || damage_meter::load_momentum(&database, id))
         .await
@@ -705,29 +707,53 @@ pub fn app_revision(state: tauri::State<'_, AppState>) -> u64 {
 }
 
 #[tauri::command]
-pub fn global_status_snapshot(state: tauri::State<'_, AppState>) -> Result<Value, String> {
-    let revision = state.revision.load(Ordering::Acquire);
-    let mut cache = state
-        .global_combat_cache
-        .lock()
-        .map_err(|_| "Global combat status cache is unavailable".to_owned())?;
-    let mut status = match cache.as_ref() {
-        Some((cached_revision, captured_at, cached))
-            if *cached_revision == revision
-                || captured_at.elapsed() < Duration::from_millis(750) =>
-        {
-            cached.clone()
-        }
-        _ => {
-            let fresh = data::global_combat_snapshot(&state.database)?;
-            *cache = Some((revision, Instant::now(), fresh.clone()));
-            fresh
-        }
-    };
-    drop(cache);
-    status["tasks"] =
-        serde_json::to_value(state.tasks.snapshot()).map_err(|error| error.to_string())?;
-    Ok(status)
+pub async fn global_status_snapshot(state: tauri::State<'_, AppState>) -> Result<Value, String> {
+    let database = state.database.clone();
+    let revision = Arc::clone(&state.revision);
+    let cache = Arc::clone(&state.global_combat_cache);
+    let tasks = state.tasks.clone();
+    // Multiple windows share this cache, but neither SQLite reads nor the
+    // cache lock should block the Tauri UI/IPC thread during combat bursts.
+    tauri::async_runtime::spawn_blocking(move || {
+        let revision = revision.load(Ordering::Acquire);
+        let mut cache = cache
+            .lock()
+            .map_err(|_| "Global combat status cache is unavailable".to_owned())?;
+        let mut status = match cache.as_ref() {
+            Some((cached_revision, captured_at, cached))
+                if captured_at.elapsed() < Duration::from_millis(750)
+                    || (*cached_revision == revision
+                        && (captured_at.elapsed() < Duration::from_secs(1)
+                            || !live_dps_needs_decay(cached))) =>
+            {
+                cached.clone()
+            }
+            _ => {
+                let fresh = data::global_combat_snapshot(&database)?;
+                *cache = Some((revision, Instant::now(), fresh.clone()));
+                fresh
+            }
+        };
+        drop(cache);
+        status["tasks"] =
+            serde_json::to_value(tasks.snapshot()).map_err(|error| error.to_string())?;
+        Ok(status)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+fn live_dps_needs_decay(snapshot: &Value) -> bool {
+    snapshot["damageEncounters"].as_array().is_some_and(|rows| {
+        rows.iter().any(|row| {
+            row["outcome"] == "active"
+                && row["players"].as_array().is_some_and(|players| {
+                    players
+                        .iter()
+                        .any(|player| player["recentDamage12"].as_u64().unwrap_or_default() > 0)
+                })
+        })
+    })
 }
 
 #[tauri::command]
@@ -1088,6 +1114,16 @@ pub fn reload_spell_catalog(state: tauri::State<'_, AppState>) -> SpellCatalogSt
 mod tests {
     use super::clear_current_group;
     use crate::infrastructure::database::Database;
+
+    #[test]
+    fn combat_cache_expires_when_active_recent_dps_can_decay() {
+        assert!(super::live_dps_needs_decay(
+            &serde_json::json!({"damageEncounters":[{"outcome":"active","players":[{"recentDamage12":120}]}]})
+        ));
+        assert!(!super::live_dps_needs_decay(
+            &serde_json::json!({"damageEncounters":[{"outcome":"active","players":[{"recentDamage12":0}]},{"outcome":"slain","players":[{"recentDamage12":120}]}]})
+        ));
+    }
 
     #[test]
     fn startup_clear_preserves_remembered_characters() {

@@ -224,6 +224,213 @@ fn writer_append_direct_spell(log: &std::path::Path) {
         .unwrap();
 }
 
+fn raid_combat_text(start: NaiveDateTime, first: usize, count: usize, rate: usize) -> String {
+    use std::fmt::Write as _;
+    let mut output = String::with_capacity(count * 95);
+    let mut stamp = String::new();
+    let mut previous = usize::MAX;
+    for index in first..first + count {
+        let second = index / rate;
+        if second != previous {
+            stamp = (start + ChronoDuration::seconds(second as i64))
+                .format("%a %b %e %H:%M:%S %Y")
+                .to_string();
+            previous = second;
+        }
+        let fighter = index % 200;
+        if fighter == 0 {
+            writeln!(
+                output,
+                "[{stamp}] You crush a raid guardian for 50 points of damage."
+            )
+            .unwrap()
+        } else {
+            writeln!(
+                output,
+                "[{stamp}] Fighter{fighter:03} crushes a raid guardian for 50 points of damage."
+            )
+            .unwrap()
+        }
+    }
+    output
+}
+
+#[test]
+#[ignore = "opt-in 200-fighter concurrent chart/ingestion burst; disposable database"]
+fn raid_live_burst_with_chart_reads() {
+    if std::env::var("ELT_BENCH_GENERATION_WRITER").as_deref() == Ok("1") {
+        crate::application::log_source_identity::with_generation_writer_for_test(
+            run_raid_live_burst,
+        );
+    } else {
+        run_raid_live_burst()
+    }
+}
+
+fn run_raid_live_burst() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct SignalOnDrop<'a>(&'a AtomicBool);
+    impl Drop for SignalOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    const FIGHTERS: usize = 200;
+    const PREFILL: usize = 180 * FIGHTERS;
+    const BURST: usize = 100_000;
+    const RATE: usize = 20_000;
+    const APPEND: usize = 1000;
+    let mut runs = Vec::new();
+    for chart_reads in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let database = Database::open(dir.path().join("loot.db")).unwrap();
+        database.migrate().unwrap();
+        let db = database.connect().unwrap();
+        db.execute(
+            "INSERT INTO app_settings(key,value) VALUES('active_character','Tester')",
+            [],
+        )
+        .unwrap();
+        drop(db);
+        let log = dir.path().join("eqlog_Tester_P1999Green.txt");
+        let mut tracker = fixture_tracker(dir.path());
+        let start = chrono::Local::now().naive_local() - ChronoDuration::seconds(180);
+        fs::write(&log, raid_combat_text(start, 0, PREFILL, FIGHTERS)).unwrap();
+        let mut offsets = HashMap::from([(log.clone(), 0)]);
+        let mut mobs = HashMap::new();
+        while offsets[&log] < fs::metadata(&log).unwrap().len() {
+            let before = offsets[&log];
+            process_log_internal(&database, &log, &mut offsets, &mut mobs, Some(&mut tracker))
+                .unwrap();
+            assert!(offsets[&log] > before);
+        }
+        let db = database.connect().unwrap();
+        let id = scalar(&db, "SELECT id FROM damage_encounters");
+        assert_eq!(scalar(&db, "SELECT COUNT(*) FROM damage_encounters"), 1);
+        assert_eq!(
+            scalar(&db, "SELECT COUNT(*) FROM damage_participant_summaries"),
+            FIGHTERS as i64
+        );
+        drop(db);
+        let writer_done = AtomicBool::new(false);
+        let consumer_done = AtomicBool::new(false);
+        let names = std::iter::once("Tester".to_owned())
+            .chain((1..6).map(|n| format!("Fighter{n:03}")))
+            .collect::<Vec<_>>();
+        let mut peak_backlog = 0;
+        let mut max_batch_ms = 0_f64;
+        let mut chart_times = Vec::<[f64; 3]>::new();
+        let elapsed = std::thread::scope(|scope| {
+            let _consumer_guard = SignalOnDrop(&consumer_done);
+            let wall = Instant::now();
+            let chart_worker = chart_reads.then(|| {
+                scope.spawn(|| {
+                    let mut samples = Vec::new();
+                    while !consumer_done.load(Ordering::Acquire) {
+                        let t = Instant::now();
+                        let _ =
+                            crate::application::damage_meter::load(&database, id, names.clone())
+                                .unwrap();
+                        let meter = t.elapsed().as_secs_f64() * 1000.0;
+                        let t = Instant::now();
+                        let _ =
+                            crate::application::damage_meter::load_momentum(&database, id).unwrap();
+                        let momentum = t.elapsed().as_secs_f64() * 1000.0;
+                        let t = Instant::now();
+                        let _ =
+                            crate::application::data::global_combat_snapshot(&database).unwrap();
+                        let global = t.elapsed().as_secs_f64() * 1000.0;
+                        samples.push([meter, momentum, global]);
+                        std::thread::sleep(Duration::from_millis(500));
+                    }
+                    samples
+                })
+            });
+            let producer_log = &log;
+            let producer_done = &writer_done;
+            let producer = scope.spawn(move || {
+                let _producer_guard = SignalOnDrop(producer_done);
+                let mut writer = OpenOptions::new().append(true).open(producer_log).unwrap();
+                let burst_start = start + ChronoDuration::seconds(180);
+                for first in (0..BURST).step_by(APPEND) {
+                    let deadline = Duration::from_secs_f64(first as f64 / RATE as f64);
+                    if let Some(wait) = deadline.checked_sub(wall.elapsed()) {
+                        std::thread::sleep(wait)
+                    }
+                    writer
+                        .write_all(
+                            raid_combat_text(burst_start, first, APPEND.min(BURST - first), RATE)
+                                .as_bytes(),
+                        )
+                        .unwrap();
+                    writer.flush().unwrap();
+                }
+                producer_done.store(true, Ordering::Release);
+            });
+            loop {
+                let size = fs::metadata(&log).unwrap().len();
+                let before = offsets[&log];
+                if writer_done.load(Ordering::Acquire)
+                    && before >= fs::metadata(&log).unwrap().len()
+                {
+                    break;
+                }
+                peak_backlog = peak_backlog.max(size.saturating_sub(before));
+                let t = Instant::now();
+                process_log_internal(&database, &log, &mut offsets, &mut mobs, Some(&mut tracker))
+                    .unwrap();
+                max_batch_ms = max_batch_ms.max(t.elapsed().as_secs_f64() * 1000.0);
+                if offsets[&log] == before {
+                    std::thread::sleep(Duration::from_millis(2))
+                }
+            }
+            let elapsed = wall.elapsed();
+            consumer_done.store(true, Ordering::Release);
+            producer.join().unwrap();
+            if let Some(worker) = chart_worker {
+                chart_times = worker.join().unwrap()
+            }
+            elapsed
+        });
+        let db = database.connect().unwrap();
+        let expected = (PREFILL + BURST) as i64;
+        assert_eq!(scalar(&db, "SELECT COUNT(*) FROM damage_encounters"), 1);
+        assert_eq!(scalar(&db, "SELECT COUNT(*) FROM damage_events"), expected);
+        assert_eq!(
+            scalar(&db, "SELECT SUM(damage) FROM damage_events"),
+            expected * 50
+        );
+        assert_eq!(
+            scalar(&db, "SELECT COUNT(*) FROM damage_participant_summaries"),
+            FIGHTERS as i64
+        );
+        assert_eq!(offsets[&log], fs::metadata(&log).unwrap().len());
+        assert!(!chart_reads || !chart_times.is_empty());
+        let meter = serde_json::to_value(
+            crate::application::damage_meter::load(&database, id, names.clone()).unwrap(),
+        )
+        .unwrap();
+        let latest = meter["cumulative"].as_array().unwrap().last().unwrap();
+        for name in &names {
+            assert_eq!(
+                latest["totals"][name],
+                json!(expected / FIGHTERS as i64 * 50)
+            );
+        }
+        let p95 = |index: usize| {
+            let mut values = chart_times.iter().map(|row| row[index]).collect::<Vec<_>>();
+            values.sort_by(f64::total_cmp);
+            values
+                .get((values.len() * 95 / 100).min(values.len().saturating_sub(1)))
+                .copied()
+        };
+        let run = json!({"chartReads":chart_reads,"generationWriter":crate::application::log_source_identity::generation_writer_enabled(),"fighters":FIGHTERS,"prefillEvents":PREFILL,"burstEvents":BURST,"offeredLinesPerSecond":RATE,"drainSeconds":elapsed.as_secs_f64(),"wallLinesPerSecond":BURST as f64/elapsed.as_secs_f64(),"peakBacklogBytes":peak_backlog,"maxBatchMs":max_batch_ms,"chartSamples":chart_times.len(),"meterP95Ms":p95(0),"momentumP95Ms":p95(1),"globalP95Ms":p95(2),"finalBacklogBytes":0,"totalDamage":expected*50});
+        println!("RAID_LIVE_BURST_PROGRESS {run}");
+        runs.push(run);
+    }
+    println!("RAID_LIVE_BURST_JSON {}", json!(runs));
+}
+
 #[test]
 fn live_batch_failures_before_first_event_midway_and_at_commit_are_atomic() {
     // A deferred foreign key fails specifically at COMMIT, not during the
@@ -1120,6 +1327,17 @@ fn run_mixed_live_ingestion_baseline() {
     let directory = tempfile::tempdir().unwrap();
     let database = Database::open(directory.path().join("loot.db")).unwrap();
     database.migrate().unwrap();
+    let direct_spell_index =
+        std::env::var("ELT_BENCH_DISABLE_METER_SPELL_INDEX").as_deref() != Ok("1");
+    if !direct_spell_index {
+        // Control only: this test created a new disposable database and does
+        // not invoke chart reads. Never alter the user's index or schema.
+        database
+            .connect()
+            .unwrap()
+            .execute_batch("DROP INDEX idx_damage_events_meter_direct_spell;")
+            .unwrap();
+    }
     let mut tracker = fixture_tracker(directory.path());
     let log_folder = directory.path().join("logs");
     fs::create_dir(&log_folder).unwrap();
@@ -1485,7 +1703,7 @@ fn run_mixed_live_ingestion_baseline() {
         json!({
             "profile": if cfg!(debug_assertions) {"debug"} else {"release"},
         "rounds":rounds,"lines":lines,"recognized":recognized,"fileBytes":file_size,"databaseBytes":database_bytes,
-            "sourceShadow":shadow_result,
+            "sourceShadow":shadow_result,"directSpellIndex":direct_spell_index,
             "batchRounds":batch_rounds,"offeredLinesPerSecond":offered_rate,"independentProducer":concurrent,
             "competingWriters":contention,"realNotifications":real_notifications,"exportNotificationSeen":export_notification_seen,"peakObservedBacklogBytes":peak_observed_backlog_bytes,"historicalRecords":historical_records,"interactiveWrites":interactive_waits.len(),"interactiveWriterWaitP95Ms":interactive_p95,"queryPlans":query_plans,
             "envelopeLinesPerSecond":lines as f64/envelope_seconds,

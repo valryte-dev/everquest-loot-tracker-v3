@@ -277,9 +277,14 @@ pub fn load_recent_damage_for_encounters(
             .join(",");
         let sql = format!(
             "SELECT event.encounter_id,event.attacker_name,SUM(event.damage)
-             FROM damage_events event
-             JOIN damage_encounters encounter ON encounter.id=event.encounter_id
-             WHERE event.encounter_id IN ({placeholders})
+             FROM damage_encounters encounter
+             CROSS JOIN damage_events event INDEXED BY idx_damage_events_encounter_time
+             WHERE encounter.id IN ({placeholders}) AND event.encounter_id=encounter.id
+               AND event.happened_at>=datetime(
+                   CASE WHEN encounter.outcome='active' THEN datetime('now','localtime')
+                        ELSE encounter.last_damage_at END,
+                   '-12 seconds'
+               )
                AND datetime(event.happened_at)>=datetime(
                    CASE WHEN encounter.outcome='active' THEN datetime('now','localtime')
                         ELSE encounter.last_damage_at END,

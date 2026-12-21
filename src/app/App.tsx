@@ -35,7 +35,7 @@ import {CharacterModelPackPanel} from "./characters/CharacterModelPackPanel";
 import {DotTrainingPage} from "./damage/DotTrainingPage";
 import {ChTrainingPage} from "./damage/ChTrainingPage";
 import {DatabaseManagementPage} from "./database/DatabaseManagementPage";
-import {damageEncounterSnapshotChanged,mergeLiveDamageEncounters,mergeRecentRows,sortLiveEncountersByPlayerTarget} from "./damage/model";
+import {damageEncounterSnapshotChanged,hasNewRecentRows,mergeLiveDamageEncounters,mergeRecentRows,sortLiveEncountersByPlayerTarget} from "./damage/model";
 import {formatCombatClock} from "./damage/meterModel";
 import {WardrobePage} from "./wardrobe/WardrobePage";
 import {PortraitStudioPage} from "./portrait-studio/PortraitStudioPage";
@@ -121,9 +121,9 @@ export function App(){
     if(membersChanged||characterChanged)next={...next,members:incomingMembers,settings:characterChanged?{...next.settings,active_character:value.activeCharacter||next.settings.active_character}:next.settings};
     if(pageRef.current==="damage"){
      const encountersChanged=damageEncounterSnapshotChanged(current.damageEncounters,value.damageEncounters);
-     const callsChanged=Boolean(value.clericHealCalls?.some(row=>!current.clericHealCalls?.some(existing=>existing.id===row.id)));
-     const slowsChanged=Boolean(value.guildSlowCalls?.some(row=>!current.guildSlowCalls?.some(existing=>existing.id===row.id)));
-     if(encountersChanged||callsChanged||slowsChanged||value.currentWeaponLoadout?.capturedAt!==current.currentWeaponLoadout?.capturedAt)next={...next,damageEncounters:mergeLiveDamageEncounters(current.damageEncounters,value.damageEncounters),clericHealCalls:mergeRecentRows(current.clericHealCalls,value.clericHealCalls),guildSlowCalls:mergeRecentRows(current.guildSlowCalls,value.guildSlowCalls),currentWeaponLoadout:value.currentWeaponLoadout||current.currentWeaponLoadout};
+     const callsChanged=hasNewRecentRows(current.clericHealCalls,value.clericHealCalls);
+     const slowsChanged=hasNewRecentRows(current.guildSlowCalls,value.guildSlowCalls);
+     if(encountersChanged||callsChanged||slowsChanged||value.currentWeaponLoadout?.capturedAt!==current.currentWeaponLoadout?.capturedAt)next={...next,damageEncounters:encountersChanged?mergeLiveDamageEncounters(current.damageEncounters,value.damageEncounters):current.damageEncounters,clericHealCalls:callsChanged?mergeRecentRows(current.clericHealCalls,value.clericHealCalls):current.clericHealCalls,guildSlowCalls:slowsChanged?mergeRecentRows(current.guildSlowCalls,value.guildSlowCalls):current.guildSlowCalls,currentWeaponLoadout:value.currentWeaponLoadout||current.currentWeaponLoadout};
     }
     if(next!==current){dataRef.current=next;setData(next)}
    }}catch{}finally{running=false;if(queued&&!stopped)void poll()}
@@ -136,7 +136,7 @@ export function App(){
  useEffect(()=>{if(!("__TAURI_INTERNALS__" in window))return;let moved:(()=>void)|undefined,resized:(()=>void)|undefined;const interacting=()=>{windowBusy.current=true;window.clearTimeout(windowSettle.current);windowSettle.current=window.setTimeout(()=>{windowBusy.current=false;if(refreshPending.current&&!document.querySelector(".modal")){refreshPending.current=false;refresh(true)}},250)};getCurrentWindow().onMoved(interacting).then(value=>moved=value);getCurrentWindow().onResized(interacting).then(value=>resized=value);return()=>{window.clearTimeout(windowSettle.current);moved?.();resized?.()}},[refresh]);
  useEffect(()=>{document.documentElement.dataset.theme=data.settings.theme||"midnight"},[data.settings.theme]);
  useEffect(()=>{window.scrollTo({top:0,left:0,behavior:"auto"})},[page]);
- const run=async(action:string,payload:Record<string,unknown>={})=>{const nonBlocking=action==="damageTracker.rescan"||action==="activityHistory.scan"||action==="damageTracker.target"||action==="damageTracker.correctTarget"||action==="database.combatPurge";if(!nonBlocking)setBusy(true);try{const result=await mutate(action,payload);window.clearTimeout(refreshTimer.current);await refresh(true);return result}catch(e){setError(String(e));return null}finally{if(!nonBlocking)setBusy(false)}};
+ const run=useCallback(async(action:string,payload:Record<string,unknown>={})=>{const nonBlocking=action==="damageTracker.rescan"||action==="activityHistory.scan"||action==="damageTracker.target"||action==="damageTracker.correctTarget"||action==="database.combatPurge";if(!nonBlocking)setBusy(true);try{const result=await mutate(action,payload);window.clearTimeout(refreshTimer.current);await refresh(true);return result}catch(e){setError(String(e));return null}finally{if(!nonBlocking)setBusy(false)}},[refresh]);
  const feature=FEATURES.find(f=>f.key===page)!;
  return <div className="app-shell">
   <aside className="rail"><div className="brand"><span className="brand-mark">EQ</span><span><strong>Loot Tracker</strong><small>Cross-platform V3</small></span></div><nav>{FEATURE_GROUPS.map(group=><section className="nav-group" key={group}><h2>{group}</h2>{FEATURES.filter(feature=>feature.group===group).map(feature=><a key={feature.key} href={`#/${feature.key}`} className={page===feature.key?"active":""}><i>{feature.icon}</i><span>{feature.shortLabel}</span></a>)}</section>)}</nav></aside>

@@ -4,7 +4,7 @@ import {getCurrentWindow} from "@tauri-apps/api/window";
 import {WebviewWindow} from "@tauri-apps/api/webviewWindow";
 import type {DamageEncounter,GlobalStatusSnapshot} from "../../shared/contracts";
 import {getDamageMeterSnapshot,getGlobalStatus} from "../../shared/backend";
-import {formatCombatClock,participantCombatSeconds,playerSpellMetrics,rankIncomingTargets,rankMeterPlayers,summarizeMeterPlayerEffects,summarizePlayerEffects} from "./meterModel";
+import {formatCombatClock,groupPlayerSpellMetrics,participantCombatSeconds,rankIncomingTargets,rankMeterPlayers,summarizeMeterPlayerEffects,summarizePlayerEffects} from "./meterModel";
 import {useLiveEncounterQuery} from "./useLiveEncounterQuery";
 import {focusedDamageEncounter,sortLiveEncountersByPlayerTarget} from "./model";
 import {calculateProcDps,DamageFighterBars,spellEffectTitle,type DamageFighterBarRow} from "./DamageFighterBars";
@@ -12,6 +12,7 @@ import {DamageIncomingBars,IncomingDamageTotal} from "./DamageIncomingBars";
 import {DamageProcSpellStack} from "./DamageProcSpellStack";
 import {DamageTrendCharts} from "./DamageTrendCharts";
 import {DamageUltraCompactMeter} from "./DamageUltraCompactMeter";
+import {useChartFrameTelemetry} from "./chartTelemetry";
 
 const isDesktop=()=>"__TAURI_INTERNALS__" in window;
 const stamp=(value:string)=>Date.parse(value.includes("T")?value:value.replace(" ","T"));
@@ -125,6 +126,7 @@ export function DamageMeterWindow({focusCurrent=false}:{focusCurrent?:boolean}){
  useEffect(()=>{if(!focusCurrent)return;const closing=()=>{if(isDesktop())void emit("current-fight-window-closed")},rememberSize=()=>{const prefix=popoutView==="ultra"?"current-fight-ultra":"current-fight-full";localStorage.setItem(`${prefix}-width`,String(window.outerWidth));localStorage.setItem(`${prefix}-height`,String(window.outerHeight))};window.addEventListener("beforeunload",closing);window.addEventListener("resize",rememberSize);return()=>{window.removeEventListener("beforeunload",closing);window.removeEventListener("resize",rememberSize)}},[focusCurrent,popoutView]);
  const focused=focusCurrent?focusedDamageEncounter(liveFights,data?.damageEncounters||[],retainedFightId):undefined;
  const fights=focusCurrent?(focused?[focused]:[]):liveFights;
+ useChartFrameTelemetry(focusCurrent?"current-fight":"damage-meter",fights.length>0);
  const toggleTop=async()=>{
   const next=!onTop;
   if(isDesktop())await getCurrentWindow().setAlwaysOnTop(next);
@@ -147,11 +149,11 @@ export function DamageMeterPanel({row,now,embedded=false,ultraCompact=false}:{ro
  const duration=Math.max(1,Math.floor((encounterEnd-stamp(row.startedAt))/1000));
  const players=rankMeterPlayers(row.players,row.totalDamage,encounterEnd);
  const names=players.slice(0,6).map(player=>player.name);
- const meter=useLiveEncounterQuery(row.id,[row.hitCount,row.lastDamageAt,row.procCount||0,names.join("|")].join(":"),!ultraCompact,row.players.length>=40||row.hitCount>=2000?1500:500,async id=>({...(await getDamageMeterSnapshot(id,names)),names}));
+ const meter=useLiveEncounterQuery(row.id,[row.hitCount,row.totalDamage,row.spellDamage,row.lastDamageAt,row.procCount||0,row.outcome,names.join("|")].join(":"),!ultraCompact,row.players.length>=40||row.hitCount>=2000?1500:500,async id=>({...(await getDamageMeterSnapshot(id,names)),names}));
  const incomingTargets=rankIncomingTargets(row.damageTargets||[]);
  const shares=new Map(previousShares.current);
- const effectsByPlayer=useMemo(()=>{const totals=summarizeMeterPlayerEffects(row,meter?.directSpells||[]);return new Map(row.players.map(player=>{
-  const metrics=playerSpellMetrics(row,player.name);
+ const effectsByPlayer=useMemo(()=>{const grouped=groupPlayerSpellMetrics(row.spellMetrics||[]),totals=summarizeMeterPlayerEffects(row,meter?.directSpells||[],grouped);return new Map(row.players.map(player=>{
+  const metrics=grouped.get(player.name.trim().toLowerCase())||[];
   return [player.name.toLowerCase(),{effects:totals.get(player.name.trim().toLowerCase())||summarizePlayerEffects(row,[],player.name),title:spellEffectTitle(metrics)}] as const;
  }))},[row.players,row.spellMetrics,meter?.directSpells]);
  useEffect(()=>{previousShares.current=new Map(players.map(player=>[player.name,player.contribution]))},[row.totalDamage,row.hitCount]);
@@ -182,6 +184,6 @@ export function DamageMeterPanel({row,now,embedded=false,ultraCompact=false}:{ro
    <section className="meter-ranking-panel incoming"><header><div><span>Incoming</span><strong>Damage taken</strong></div><IncomingDamageTotal totalDamage={row.incomingDamage||0} durationSeconds={duration}/></header><DamageIncomingBars targets={incomingTargets} activeCharacter={row.character}/></section>
   </div>
   <DamageProcSpellStack row={row}/>
-  <DamageTrendCharts events={meter?.timeline||[]} startedAt={row.startedAt} names={meter?.names||names} durationSeconds={duration}/>
+  {meter&&<DamageTrendCharts cumulative={meter.cumulative} recent={meter.timeline} names={meter.names} durationSeconds={duration}/>}
  </article>;
 }

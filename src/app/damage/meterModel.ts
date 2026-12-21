@@ -1,4 +1,4 @@
-import type {DamageEncounter,DamageEvent,DamageParticipant,DamageSpellMetric,DamageTarget,MeterDamageBucket,MeterDirectSpellTotal} from "../../shared/contracts";
+import type {DamageEncounter,DamageEvent,DamageParticipant,DamageSpellMetric,DamageTarget,MeterDamageBucket,MeterDirectSpellTotal,MeterSecondDamageBucket,MeterTrendPoint} from "../../shared/contracts";
 
 const stamp=(value:string)=>Date.parse(value.includes("T")?value:value.replace(" ","T"));
 
@@ -67,6 +67,15 @@ export function playerSpellMetrics(encounter:DamageEncounter,playerName:string):
  return (encounter.spellMetrics||[]).filter(metric=>metric.playerName.trim().toLowerCase()===wanted);
 }
 
+export function groupPlayerSpellMetrics(metrics:DamageSpellMetric[]):Map<string,DamageSpellMetric[]>{
+ const byPlayer=new Map<string,DamageSpellMetric[]>();
+ for(const metric of metrics){
+  const key=metric.playerName.trim().toLowerCase(),rows=byPlayer.get(key)||[];
+  rows.push(metric);byPlayer.set(key,rows);
+ }
+ return byPlayer;
+}
+
 export function summarizeSpellMetrics(metrics:DamageSpellMetric[]):SpellMetricTotals{
  return metrics.reduce((total,metric)=>({
   procCount:total.procCount+metric.procCount,
@@ -123,14 +132,7 @@ export function summarizeEncounterPlayerEffects(encounter:DamageEncounter,events
  return summarizeMeterPlayerEffects(encounter,[...directByPlayer].map(([attacker,total])=>({attacker,...total})));
 }
 
-export function summarizeMeterPlayerEffects(encounter:DamageEncounter,directSpells:MeterDirectSpellTotal[]):Map<string,PlayerEffectTotals>{
- const metricsByPlayer=new Map<string,DamageSpellMetric[]>();
- for(const metric of encounter.spellMetrics||[]){
-  const key=metric.playerName.trim().toLowerCase();
-  const rows=metricsByPlayer.get(key)||[];
-  rows.push(metric);
-  metricsByPlayer.set(key,rows);
- }
+export function summarizeMeterPlayerEffects(encounter:DamageEncounter,directSpells:MeterDirectSpellTotal[],metricsByPlayer=groupPlayerSpellMetrics(encounter.spellMetrics||[])):Map<string,PlayerEffectTotals>{
  const directByPlayer=new Map(directSpells.map(row=>[row.attacker.trim().toLowerCase(),row]));
  const totals=new Map<string,PlayerEffectTotals>();
  for(const player of encounter.players){
@@ -184,10 +186,6 @@ export function rankMobsByPerformance(encounters:DamageEncounter[],limit=8):MobP
 export interface RollingDpsPoint {
  second:number;
  dps:Record<string,number>;
-}
-export interface MeterTrendPoint {
- second:number;
- totals:Record<string,number>;
 }
 
 export function formatCombatClock(seconds:number):string{
@@ -246,15 +244,19 @@ export function buildMeterTrend(events:MeterDamageBucket[],startedAt:string,name
  return sampled;
 }
 export function buildRollingDpsTrend(events:MeterDamageBucket[],startedAt:string,names:string[],durationSeconds:number,windowSeconds=30,horizonSeconds=120):RollingDpsPoint[]{
+ const origin=stamp(startedAt);
+ return buildRollingDpsFromSeconds(events.map(event=>({second:Math.max(0,Math.floor((stamp(event.happenedAt)-origin)/1000)),attacker:event.attacker,damage:event.damage})),names,durationSeconds,windowSeconds,horizonSeconds);
+}
+export function buildRollingDpsFromSeconds(events:MeterSecondDamageBucket[],names:string[],durationSeconds:number,windowSeconds=30,horizonSeconds=120):RollingDpsPoint[]{
  const canonical=new Map(names.map(name=>[name.toLowerCase(),name]));
  const bySecond=new Map<number,Map<string,number>>();
  const duration=Math.max(0,Math.floor(durationSeconds)),window=Math.max(1,Math.floor(windowSeconds));
  const start=Math.max(0,duration-Math.max(1,Math.floor(horizonSeconds))),points:RollingDpsPoint[]=[];
- const firstNeeded=Math.max(0,start-window+1),startStamp=stamp(startedAt);
+ const firstNeeded=Math.max(0,start-window+1);
  for(const event of events){
   const name=canonical.get(event.attacker.toLowerCase());
   if(!name)continue;
-  const second=Math.max(0,Math.floor((stamp(event.happenedAt)-startStamp)/1000));
+  const second=event.second;
   if(second>duration||second<firstNeeded)continue;
   const bucket=bySecond.get(second)||new Map<string,number>();
   bucket.set(name,(bucket.get(name)||0)+event.damage);

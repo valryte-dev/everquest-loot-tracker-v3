@@ -27,6 +27,7 @@ The architecture work was delivered as additive, independently tagged checkpoint
 | `pre-log-scanner-shadow-2026-12-20` | Verified schema-61 live-generation shadow and restart-state baseline (`aa63a02`). |
 | `pre-generation-writer-compatibility-2026-12-20` | Schema-63 proposed immutable keys and evidence resolver; no generation-aware production writes (`88b2f00`). |
 | `pre-canonical-history-reader-2026-12-20` | Verified fixture-only canonical live transaction before historical reader changes (`0b89d3c`). |
+| `pre-raid-chart-read-optimization-2026-12-20` | Schema-64 single-generation-cursor and copied fixture recovery checkpoint before live raid read-model work (`a0ea971`). |
 
 ## High-throughput ingestion branch checkpoints (2026-12-20)
 
@@ -54,6 +55,8 @@ Schema 61 adds only `log_sources` and `log_source_aliases` for opt-in live gener
 Schema 62 adds `log_source_scan_state` and `log_source_scanner_cursors`; it seeds the first only from previously observed shadow generations. All four existing historical cursors and their event tables are unchanged. Historical and live fingerprints share the physical generation, but only the historical high water is stored in the new state table so live commits retain one shadow row update. Older code ignores the new tables; a later upgrade can conservatively adopt a generation created by schema-61 code during rollback. The explicit XP and damage rebuild operations rewind their derived shadow cursors with the corresponding legacy cursor reset. Leave both new tables in place for code rollback. The opt-in flag is unchanged.
 
 Schema 63 adds only `log_source_event_keys`, an immutable proposed namespace per generation. Existing single, unambiguous aliases can retain their pathname as the proposed key; ambiguous or reused paths obtain a `log-source://<id>` proposal. This table changes neither the existing event rows nor their unique indexes. The watcher and historical scanners still write the legacy pathname, and observation records disagreement if either the proposed key or the offset differs. Older builds ignore the new table. No user database cutover or rollback compatibility exception has been implemented.
+
+Schema 64 adds a bounded replay-range lookup index and a separate historical spell boundary table. The canonical generation-aware writer is still fixture-only. Schema 65 adds a covering partial index on direct-spell candidate rows for the live meter; ordinary melee and synthetic proc/DoT records are excluded. No records are rewritten or deleted. Leave the new index and derived boundaries in place when reverting to the prior legacy-mode executable. The new bounded chart IPC contract is bundled with its matching frontend, and raw historical detail remains unchanged. See [performance progress](performance/implementation-progress.md) for the measured 200-fighter raid query and burst checks. A pre-compatibility executable is still not safe against a database that has actually accepted opaque event keys; no production activation has been performed.
 
 ## Combat schema compatibility
 

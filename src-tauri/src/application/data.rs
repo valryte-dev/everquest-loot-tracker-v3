@@ -918,7 +918,10 @@ pub fn damage_encounter_telemetry(database: &Database, id: i64) -> Result<Value,
 }
 
 pub fn global_combat_snapshot(database: &Database) -> Result<Value, String> {
-    let connection = database.connect().map_err(|error| error.to_string())?;
+    let mut database_connection = database.connect().map_err(|error| error.to_string())?;
+    // The bars, active spell totals and short-window DPS must describe one
+    // committed combat snapshot even when the watcher commits between queries.
+    let connection = database_connection.transaction().map_err(err)?;
     let eq_time = eq_time::snapshot(&connection)?;
     let active_character = connection
         .query_row(
@@ -956,8 +959,12 @@ pub fn global_combat_snapshot(database: &Database) -> Result<Value, String> {
         "SELECT e.id,e.character_name,e.mob_name,e.started_at,e.ended_at,e.last_damage_at,
                 e.total_damage,e.melee_damage,e.spell_damage,e.hit_count,e.max_hit,e.outcome,e.source_file,
                 (SELECT GROUP_CONCAT(name,char(31)) FROM (
-                    SELECT w.primary_weapon_name name FROM damage_events de JOIN character_weapon_loadouts w ON w.id=de.weapon_loadout_id WHERE de.encounter_id=e.id AND COALESCE(w.primary_weapon_name,'')<>''
-                    UNION SELECT w.secondary_weapon_name name FROM damage_events de JOIN character_weapon_loadouts w ON w.id=de.weapon_loadout_id WHERE de.encounter_id=e.id AND COALESCE(w.secondary_weapon_name,'')<>''
+                    SELECT DISTINCT CASE slot WHEN 0 THEN w.primary_weapon_name ELSE w.secondary_weapon_name END AS name
+                    FROM (SELECT DISTINCT weapon_loadout_id FROM damage_events WHERE encounter_id=e.id AND weapon_loadout_id IS NOT NULL) l
+                    JOIN character_weapon_loadouts w ON w.id=l.weapon_loadout_id
+                    CROSS JOIN (SELECT 0 AS slot UNION ALL SELECT 1)
+                    WHERE COALESCE(CASE slot WHEN 0 THEN w.primary_weapon_name ELSE w.secondary_weapon_name END,'')<>''
+                    ORDER BY name
                 )),
                 (SELECT json_group_array(json_object('name',attacker_name,'totalDamage',total_damage,'hitCount',hit_count,'firstDamageAt',first_damage_at,'lastDamageAt',last_damage_at))
                  FROM (SELECT attacker_name,total_damage,hit_count,first_damage_at,last_damage_at
@@ -966,9 +973,8 @@ pub fn global_combat_snapshot(database: &Database) -> Result<Value, String> {
                        SELECT COALESCE(NULLIF(attacker_name,''),'Unknown'),SUM(damage),COUNT(*),MIN(happened_at),MAX(happened_at)
                        FROM damage_events WHERE encounter_id=e.id AND NOT EXISTS(SELECT 1 FROM damage_participant_summaries WHERE encounter_id=e.id)
                        GROUP BY attacker_name COLLATE NOCASE ORDER BY total_damage DESC)),
-                COALESCE((SELECT SUM(damage) FROM damage_received_events WHERE encounter_id=e.id),0),
-                COALESCE((SELECT COUNT(*) FROM damage_received_events WHERE encounter_id=e.id),0),
-                COALESCE((SELECT MAX(damage) FROM damage_received_events WHERE encounter_id=e.id),0),
+                (SELECT json_object('damage',COALESCE(SUM(damage),0),'hits',COUNT(*),'maxHit',COALESCE(MAX(damage),0))
+                 FROM damage_received_events WHERE encounter_id=e.id),
                 (SELECT json_group_array(json_object(
                     'name',target_name,'totalDamage',total_damage,'hitCount',hit_count,
                     'maxHit',max_hit,'firstDamageAt',first_damage_at,'lastDamageAt',last_damage_at
@@ -985,14 +991,17 @@ pub fn global_combat_snapshot(database: &Database) -> Result<Value, String> {
          FROM damage_encounters e
          WHERE e.outcome='active' OR e.last_damage_at>=datetime('now','localtime','-45 seconds')
          ORDER BY e.last_damage_at DESC,e.id DESC LIMIT 8",
-        |row|Ok(json!({"id":row.get::<_,i64>(0)?,"character":row.get::<_,String>(1)?,"mobName":row.get::<_,String>(2)?,
+        |row|{
+            let incoming:Value=serde_json::from_str(&row.get::<_,String>(15)?).unwrap_or_else(|_|json!({}));
+            Ok(json!({"id":row.get::<_,i64>(0)?,"character":row.get::<_,String>(1)?,"mobName":row.get::<_,String>(2)?,
             "startedAt":row.get::<_,String>(3)?,"endedAt":row.get::<_,Option<String>>(4)?,"lastDamageAt":row.get::<_,String>(5)?,
             "totalDamage":row.get::<_,i64>(6)?,"meleeDamage":row.get::<_,i64>(7)?,"spellDamage":row.get::<_,i64>(8)?,
             "hitCount":row.get::<_,i64>(9)?,"maxHit":row.get::<_,i64>(10)?,"outcome":row.get::<_,String>(11)?,
             "sourceFile":row.get::<_,String>(12)?,"weapons":names(row.get::<_,Option<String>>(13)?),
             "players":row.get::<_,Option<String>>(14)?.and_then(|v|serde_json::from_str::<Value>(&v).ok()).unwrap_or_else(||json!([])),
-            "incomingDamage":row.get::<_,i64>(15)?,"incomingHitCount":row.get::<_,i64>(16)?,
-            "incomingMaxHit":row.get::<_,i64>(17)?,"damageTargets":row.get::<_,Option<String>>(18)?.and_then(|v|serde_json::from_str::<Value>(&v).ok()).unwrap_or_else(||json!([])) })))?;
+            "incomingDamage":incoming["damage"].as_i64().unwrap_or_default(),"incomingHitCount":incoming["hits"].as_i64().unwrap_or_default(),
+            "incomingMaxHit":incoming["maxHit"].as_i64().unwrap_or_default(),"damageTargets":row.get::<_,Option<String>>(16)?.and_then(|v|serde_json::from_str::<Value>(&v).ok()).unwrap_or_else(||json!([])) }))
+        })?;
     attach_active_dots(&connection, &mut encounters)?;
     attach_spell_metrics(&connection, &mut encounters)?;
     attach_recent_damage(&connection, &mut encounters)?;
@@ -1045,9 +1054,9 @@ pub fn global_combat_snapshot(database: &Database) -> Result<Value, String> {
             }))
         },
     )?;
-    Ok(
-        json!({"theme":theme,"activeCharacter":active_character,"preferredTargetCharacter":preferred_target_character,"preferredTargetEncounterId":preferred_target_encounter_id,"currentWeaponLoadout":loadout,"eqTime":eq_time,"members":members,"damageEncounters":encounters,"clericHealCalls":cleric_heal_calls,"guildSlowCalls":guild_slow_calls,"tasks":[]}),
-    )
+    let snapshot = json!({"theme":theme,"activeCharacter":active_character,"preferredTargetCharacter":preferred_target_character,"preferredTargetEncounterId":preferred_target_encounter_id,"currentWeaponLoadout":loadout,"eqTime":eq_time,"members":members,"damageEncounters":encounters,"clericHealCalls":cleric_heal_calls,"guildSlowCalls":guild_slow_calls,"tasks":[]});
+    connection.commit().map_err(err)?;
+    Ok(snapshot)
 }
 
 pub fn page_snapshot(database: &Database, page: &str) -> Result<Value, String> {
@@ -3759,6 +3768,8 @@ mod tests {
             "INSERT INTO damage_received_events(encounter_id,happened_at,attacker_name,target_name,attack_kind,damage,raw_line,source_file,source_offset) VALUES(1,'2026-09-06 12:00:01','a test mob','Test','hit',17,'test line','eqlog_Test_P1999Green.txt',3)",
             [],
         ).unwrap();
+        connection.execute_batch("INSERT INTO character_weapon_loadouts(id,character_name,captured_at,primary_weapon_name,secondary_weapon_name,source_file) VALUES(1,'Test','2026-09-06 12:00:00','Alpha Blade','Beta Shield','fixture'),(2,'Test','2026-09-06 12:00:01','Gamma Sword','Beta Shield','fixture');
+            INSERT INTO damage_events(encounter_id,happened_at,damage_type,attack_kind,damage,raw_line,source_file,source_offset,weapon_loadout_id,attacker_name) VALUES(1,'2026-09-06 12:00:00','melee','hit',3,'fixture','fixture',0,1,'Test'),(1,'2026-09-06 12:00:01','melee','hit',3,'fixture','fixture',1,1,'Test'),(1,'2026-09-06 12:00:01','melee','hit',4,'fixture','fixture',2,2,'Test');").unwrap();
         connection
             .execute_batch(
                 "INSERT INTO app_settings(key,value) VALUES('active_character','Test');
@@ -3775,6 +3786,13 @@ mod tests {
         assert_eq!(status["preferredTargetCharacter"], "Test");
         assert_eq!(status["preferredTargetEncounterId"], 1);
         assert_eq!(status["theme"], "soft-dark");
+        assert_eq!(
+            status["damageEncounters"][0]["weapons"],
+            json!(["Alpha Blade", "Beta Shield", "Gamma Sword"])
+        );
+        assert_eq!(status["damageEncounters"][0]["incomingDamage"], 17);
+        assert_eq!(status["damageEncounters"][0]["incomingHitCount"], 1);
+        assert_eq!(status["damageEncounters"][0]["incomingMaxHit"], 17);
         assert_eq!(
             status["damageEncounters"][0]["damageTargets"][0]["name"],
             "Test"

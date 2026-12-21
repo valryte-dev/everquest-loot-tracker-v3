@@ -73,8 +73,11 @@ export interface ActiveDot { id:number; spellName:string; targetName:string; cas
 export interface DamageEncounter { id:number; character:string; mobName:string; startedAt:string; endedAt?:string; lastDamageAt:string; totalDamage:number; meleeDamage:number; spellDamage:number; hitCount:number; maxHit:number; incomingDamage?:number; incomingHitCount?:number; incomingMaxHit?:number; procCount?:number; directProcDamage?:number; dotDamage?:number; procDotDamage?:number; totalProcDamage?:number; spellMetrics?:DamageSpellMetric[]; trackedSpells?:TrackedSpellActivity[]; outcome:"active"|"slain"|"playerDeath"|"disengaged"; sourceFile:string; weapons:string[]; players:DamageParticipant[]; damageTargets?:DamageTarget[]; activeDots?:ActiveDot[]; isProtected?:boolean; protectedAt?:string }
 export interface DamageEvent { id:number; happenedAt:string; attacker:string; damageType:"melee"|"spell"; source?: "explicit"|"dot"|"proc"; attack:string; damage:number; primaryWeapon?:string; primaryItemId?:number; secondaryWeapon?:string; secondaryItemId?:number }
 export interface MeterDamageBucket {happenedAt:string;attacker:string;damage:number}
+export interface MomentumDamageBucket {happenedAt:string;groupDamage:number;personalDamage:number}
+export interface MeterSecondDamageBucket {second:number;attacker:string;damage:number}
+export interface MeterTrendPoint {second:number;totals:Record<string,number>}
 export interface MeterDirectSpellTotal {attacker:string;count:number;damage:number}
-export interface DamageMeterSnapshot {timeline:MeterDamageBucket[];directSpells:MeterDirectSpellTotal[]}
+export interface DamageMeterSnapshot {timeline:MeterSecondDamageBucket[];cumulative:MeterTrendPoint[];directSpells:MeterDirectSpellTotal[]}
 export interface DamageAttackTypeMetric { attack:string; damageType:"melee"|"spell"; totalDamage:number; hitCount:number; maxHit:number }
 export interface IncomingDamageEvent { id:number; happenedAt:string; attacker:string; target:string; attack:string; damage:number }
 export interface DamageEncounterDetail extends DamageEncounter { events:DamageEvent[]; incomingEvents:IncomingDamageEvent[] }
