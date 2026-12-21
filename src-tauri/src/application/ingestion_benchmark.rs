@@ -710,6 +710,187 @@ fn canonical_live_writer_recovers_replacement_alias_and_restart() {
 }
 
 #[test]
+fn canonical_scanners_reconcile_rotated_history_and_rebuild_group_context() {
+    crate::application::log_source_identity::with_generation_writer_for_test(|| {
+        for history_first in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let database = Database::open(dir.path().join("loot.db")).unwrap();
+            database.migrate().unwrap();
+            let log = dir.path().join("eqlog_Tester_P1999Green.txt");
+            let rotated = dir.path().join("eqlog_Tester_P1999Green.txt.1");
+            let alias = dir.path().join("eqlog_Tester_P1999Green.txt.2");
+            let mut first = fixture(0, 1, true);
+            first.push_str("[Sat Sep  5 10:00:14 2026] You have been slain by a frost giant!\n");
+            let mut second = fixture(1, 1, true);
+            second.push_str("[Sat Sep  5 10:00:34 2026] You have been slain by a frost giant!\n");
+            assert_eq!(first.len(), second.len());
+            fs::write(&log, first.as_bytes()).unwrap();
+            let mut live_tracker = fixture_tracker(dir.path());
+            let mut offsets = HashMap::from([(log.clone(), 0)]);
+            let mut mobs = HashMap::new();
+            let scan_full = || {
+                let mut history_tracker =
+                    DotTracker::new(SpellCatalog::open(dir.path().join("spells.db")).unwrap());
+                super::scan_history_file(&database, &log).unwrap();
+                super::scan_experience_backfill_file(&database, &log).unwrap();
+                super::scan_death_report_file(&database, &log).unwrap();
+                super::scan_damage_file_with_dots(&database, &log, &mut history_tracker).unwrap();
+            };
+            if history_first {
+                scan_full();
+            }
+            process_log_internal(
+                &database,
+                &log,
+                &mut offsets,
+                &mut mobs,
+                Some(&mut live_tracker),
+            )
+            .unwrap();
+            if !history_first {
+                scan_full();
+            }
+            fs::rename(&log, &rotated).unwrap();
+            fs::hard_link(&rotated, &alias).unwrap();
+            fs::write(&log, second.as_bytes()).unwrap();
+            // All physical-path legacy cursors are already at this size.
+            // The directory pass must still find and scan the new generation.
+            super::scan_history_directory(&database, dir.path()).unwrap();
+            let db = database.connect().unwrap();
+            assert_eq!(scalar(&db, "SELECT COUNT(*) FROM log_sources"), 2);
+            assert_eq!(
+                scalar(&db, "SELECT COUNT(*) FROM log_source_scanner_cursors"),
+                8
+            );
+            assert_eq!(
+                scalar(
+                    &db,
+                    "SELECT MIN(byte_offset) FROM log_source_scanner_cursors"
+                ),
+                second.len() as i64
+            );
+            assert_eq!(scalar(&db, "SELECT COUNT(*) FROM death_reports"), 2);
+            assert_eq!(scalar(&db, "SELECT COUNT(*) FROM activity_loot_history"), 2);
+            assert_eq!(
+                scalar(&db, "SELECT COUNT(*) FROM experience_gain_events"),
+                2
+            );
+            let change = process_log_internal(
+                &database,
+                &log,
+                &mut offsets,
+                &mut mobs,
+                Some(&mut live_tracker),
+            )
+            .unwrap();
+            assert!(change.backlog);
+            process_log_internal(
+                &database,
+                &log,
+                &mut offsets,
+                &mut mobs,
+                Some(&mut live_tracker),
+            )
+            .unwrap();
+            let rows = db.prepare("SELECT encounter_id,source_file,source_offset,attack_kind,damage,attacker_name,happened_at FROM damage_events ORDER BY id").unwrap().query_map([],|row|Ok((row.get::<_,i64>(0)?,row.get::<_,String>(1)?,row.get::<_,i64>(2)?,row.get::<_,String>(3)?,row.get::<_,i64>(4)?,row.get::<_,String>(5)?,row.get::<_,String>(6)?))).unwrap().collect::<Result<Vec<_>,_>>().unwrap();
+            assert_eq!(
+                scalar(&db, "SELECT SUM(damage) FROM damage_events"),
+                750,
+                "{rows:?}"
+            );
+            let encounters = db.prepare("SELECT id,source_file,mob_name,first_source_offset,last_source_offset,outcome,total_damage FROM damage_encounters ORDER BY id").unwrap().query_map([],|row|Ok((row.get::<_,i64>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,i64>(3)?,row.get::<_,i64>(4)?,row.get::<_,String>(5)?,row.get::<_,i64>(6)?))).unwrap().collect::<Result<Vec<_>,_>>().unwrap();
+            assert_eq!(encounters.len(), 2, "{encounters:?}");
+            assert!(
+                encounters
+                    .iter()
+                    .all(|entry| entry.5 == "slain" && entry.6 == 375),
+                "{encounters:?}"
+            );
+            assert_eq!(scalar(&db, "SELECT COUNT(*) FROM proc_occurrences"), 2);
+            assert_eq!(scalar(&db, "SELECT COUNT(*) FROM cleric_heal_calls"), 2);
+            // Explicit group rebuild must clear the current generation, not
+            // the unrelated old path, and not clear an alias twice.
+            db.execute("INSERT INTO app_settings(key,value) VALUES('logs_directory',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[dir.path().display().to_string()]).unwrap();
+            db.execute("DELETE FROM experience_gain_group_members", [])
+                .unwrap();
+            super::rebuild_experience_history(&database, |_| {}).unwrap();
+            assert_eq!(
+                scalar(&db, "SELECT COUNT(*) FROM experience_gain_events"),
+                2
+            );
+            assert_eq!(
+                scalar(&db, "SELECT COUNT(*) FROM experience_gain_group_members"),
+                4
+            );
+            super::scan_history_directory(&database, dir.path()).unwrap();
+            assert_eq!(scalar(&db, "SELECT COUNT(*) FROM death_reports"), 2);
+            assert_eq!(scalar(&db, "SELECT SUM(damage) FROM damage_events"), 750);
+            assert_eq!(
+                scalar(
+                    &db,
+                    "SELECT SUM(mismatch_count) FROM log_source_scanner_cursors"
+                ),
+                0
+            );
+            assert_eq!(
+                scalar(
+                    &db,
+                    "SELECT SUM(key_mismatch_count) FROM log_source_event_keys"
+                ),
+                0
+            );
+        }
+    });
+}
+
+#[test]
+fn canonical_damage_scanner_resumes_persisted_attribution_after_restart() {
+    crate::application::log_source_identity::with_generation_writer_for_test(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let database = Database::open(dir.path().join("loot.db")).unwrap();
+        database.migrate().unwrap();
+        let log = dir.path().join("eqlog_Tester_P1999Green.txt");
+        let content = fixture(0, 1, true);
+        let split = content[..content.find("You crush a frost giant for 40").unwrap()]
+            .rfind('\n')
+            .unwrap()
+            + 1;
+        fs::write(&log, &content.as_bytes()[..split]).unwrap();
+        let mut tracker = fixture_tracker(dir.path());
+        super::scan_damage_file_with_dots(&database, &log, &mut tracker).unwrap();
+        let db = database.connect().unwrap();
+        assert_eq!(
+            scalar(&db, "SELECT byte_offset FROM log_source_damage_boundaries"),
+            split as i64
+        );
+        drop(tracker);
+        fs::write(&log, content.as_bytes()).unwrap();
+        let mut tracker =
+            DotTracker::new(SpellCatalog::open(dir.path().join("spells.db")).unwrap());
+        db.execute_batch("CREATE TRIGGER historical_boundary_failure BEFORE UPDATE ON damage_scan_cursors BEGIN SELECT RAISE(ABORT,'fixture failure'); END;").unwrap();
+        assert!(super::scan_damage_file_with_dots(&database, &log, &mut tracker).is_err());
+        assert_eq!(
+            scalar(&db, "SELECT byte_offset FROM log_source_damage_boundaries"),
+            split as i64
+        );
+        db.execute_batch("DROP TRIGGER historical_boundary_failure;")
+            .unwrap();
+        super::scan_damage_file_with_dots(&database, &log, &mut tracker).unwrap();
+        assert_eq!(scalar(&db, "SELECT SUM(damage) FROM damage_events"), 375);
+        assert_eq!(scalar(&db, "SELECT COUNT(*) FROM proc_occurrences"), 1);
+        assert_eq!(
+            scalar(&db, "SELECT byte_offset FROM log_source_damage_boundaries"),
+            content.len() as i64
+        );
+        let query_plan: String=db.query_row("EXPLAIN QUERY PLAN SELECT id,last_source_offset FROM damage_encounters WHERE source_file=?1 AND character_name=?2 COLLATE NOCASE AND mob_name=?3 COLLATE NOCASE AND first_source_offset<=?4 ORDER BY first_source_offset DESC LIMIT 1",rusqlite::params![log.display().to_string(),"Tester","a frost giant",0],|row|row.get(3)).unwrap();
+        assert!(
+            query_plan.contains("idx_damage_encounters_source_target_start"),
+            "{query_plan}"
+        );
+    });
+}
+
+#[test]
 fn proposed_generation_key_separates_reused_offsets_and_preserved_ranges() {
     use crate::application::log_source_identity as identity;
     let dir = tempfile::tempdir().unwrap();
@@ -945,7 +1126,20 @@ fn run_mixed_live_ingestion_baseline() {
                 waits
             }));
             let historical = contention.then(|| {
-                scope.spawn(|| super::scan_history_file(&database, &history_log).unwrap())
+                let canonical =
+                    crate::application::log_source_identity::generation_writer_enabled();
+                let database = &database;
+                let history_log = &history_log;
+                scope.spawn(move || {
+                    let scan = || super::scan_history_file(database, history_log).unwrap();
+                    if canonical {
+                        crate::application::log_source_identity::with_generation_writer_for_test(
+                            scan,
+                        )
+                    } else {
+                        scan()
+                    }
+                })
             });
             let (tx, rx) = mpsc::channel();
             let export_fixture = log_folder.join("Tester-Inventory.txt");

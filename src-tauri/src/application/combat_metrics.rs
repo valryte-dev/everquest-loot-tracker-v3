@@ -207,6 +207,18 @@ pub(super) fn insert_or_get_damage_encounter(
     {
         return Ok(id);
     }
+    // A plain historical pass may already have closed this fight without
+    // spell attribution. A later replay can discover damage or a landing
+    // inside the original encounter's offset range. Seek to its nearest
+    // preceding fight, then check the range; do not scan historical rows.
+    let previous = connection.prepare_cached(
+        "SELECT id,last_source_offset FROM damage_encounters WHERE source_file=? AND character_name=? COLLATE NOCASE AND mob_name=? COLLATE NOCASE AND first_source_offset<=?4 ORDER BY first_source_offset DESC LIMIT 1"
+    ).map_err(|error|error.to_string())?.query_row(
+        params![source,character,mob_name,source_offset], |row| Ok((row.get::<_,i64>(0)?,row.get::<_,i64>(1)?)),
+    ).optional().map_err(|error|error.to_string())?;
+    if let Some((id, _)) = previous.filter(|(_, last)| *last >= source_offset) {
+        return Ok(id);
+    }
     let inserted = connection
         .execute(
             "INSERT OR IGNORE INTO damage_encounters(

@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet("Frontend", "Full", "Standalone", "All", "Smoke", "SpellCatalogLive", "IngestionBenchmark")]
+    [ValidateSet("Frontend", "Rust", "Full", "Standalone", "All", "Smoke", "SpellCatalogLive", "IngestionBenchmark")]
     [string]$Mode = "Full",
     [ValidateRange(1, 4)]
     [int]$Jobs = 2,
@@ -41,6 +41,16 @@ $startedAt = (Get-Date).ToUniversalTime()
 try {
     if ($Mode -eq "Smoke") {
         Write-Output "Background validation worker ready: priority=$($current.PriorityClass), jobs=$Jobs"
+    }
+    if ($Mode -eq "Rust") {
+        Push-Location -LiteralPath (Join-Path $repoRoot "src-tauri")
+        try {
+            $rustArguments = @("test", "--lib", "--jobs", [string]$Jobs)
+            if ($TestPath) { $rustArguments += $TestPath }
+            Invoke-ValidationStep "Rust focused library tests" { & cargo @rustArguments -- --nocapture }
+        } finally {
+            Pop-Location
+        }
     }
     if ($Mode -eq "IngestionBenchmark") {
         $env:ELT_INGESTION_METRICS = "1"

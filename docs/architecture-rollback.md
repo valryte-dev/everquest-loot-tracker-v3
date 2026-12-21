@@ -25,6 +25,8 @@ The architecture work was delivered as additive, independently tagged checkpoint
 | `pre-high-throughput-ingestion-2026-12-20` | Baseline including unreleased features, before high-throughput ingestion telemetry and benchmarking (52d9ae6). |
 | `pre-log-source-identity-2026-12-20` | Verified schema-60 throughput baseline before shadow source identity and restart state (`0ab206d`). |
 | `pre-log-scanner-shadow-2026-12-20` | Verified schema-61 live-generation shadow and restart-state baseline (`aa63a02`). |
+| `pre-generation-writer-compatibility-2026-12-20` | Schema-63 proposed immutable keys and evidence resolver; no generation-aware production writes (`88b2f00`). |
+| `pre-canonical-history-reader-2026-12-20` | Verified fixture-only canonical live transaction before historical reader changes (`0b89d3c`). |
 
 ## High-throughput ingestion branch checkpoints (2026-12-20)
 

@@ -1144,27 +1144,55 @@ pub fn rebuild_experience_history(
         inserted,
         done: false,
     });
+    let generation_writer = super::log_source_identity::generation_writer_enabled();
+    let mut rebuilt_sources = HashSet::new();
     for (index, path) in paths.iter().enumerate() {
-        let source = path.display().to_string();
+        let mut source = path.display().to_string();
         let size = fs::metadata(path).map_err(|error| error.to_string())?.len();
         let mut previous_offset = u64::MAX;
         let mut historical_group = HashSet::new();
+        let mut skip_alias = false;
         {
             let _writer_guard = database.writer_guard();
-            let connection = database.connect().map_err(|error| error.to_string())?;
-            connection
-                .execute(
-                    "DELETE FROM experience_gain_group_members
+            let mut connection = database.connect().map_err(|error| error.to_string())?;
+            let transaction = connection.transaction().map_err(|e| e.to_string())?;
+            if generation_writer {
+                let mut file = File::open(path).map_err(|e| e.to_string())?;
+                let actual_size = file.metadata().map_err(|e| e.to_string())?.len();
+                let observation = super::log_source_identity::observe_scan(
+                    &transaction,
+                    &mut file,
+                    &source,
+                    &character_from_log(path).unwrap_or_else(|| "Unknown".into()),
+                    actual_size,
+                    super::log_source_identity::Scanner::Experience,
+                    0,
+                )?;
+                source = observation.event_key;
+                skip_alias = !rebuilt_sources.insert(source.clone());
+            }
+            if !skip_alias {
+                transaction
+                    .execute(
+                        "DELETE FROM experience_gain_group_members
                      WHERE experience_gain_event_id IN (
                         SELECT id FROM experience_gain_events WHERE source_file=?
                      )",
-                    [&source],
-                )
-                .map_err(|error| error.to_string())?;
+                        [&source],
+                    )
+                    .map_err(|error| error.to_string())?;
+            }
+            transaction.commit().map_err(|e| e.to_string())?;
         }
         loop {
-            inserted +=
-                scan_experience_backfill_file_with_group(database, path, &mut historical_group)?;
+            if !skip_alias {
+                inserted += scan_experience_backfill_file_with_group(
+                    database,
+                    path,
+                    &mut historical_group,
+                    generation_writer.then_some(source.as_str()),
+                )?;
+            }
             let connection = database.connect().map_err(|error| error.to_string())?;
             let offset = connection
                 .query_row(
@@ -1175,7 +1203,7 @@ pub fn rebuild_experience_history(
                 .optional()
                 .map_err(|error| error.to_string())?
                 .unwrap_or(0);
-            let file_done = offset >= size || offset == previous_offset;
+            let file_done = skip_alias || offset >= size || offset == previous_offset;
             report(ExperienceHistoryProgress {
                 completed_bytes: completed_bytes.saturating_add(offset.min(size)),
                 total_bytes,
@@ -1329,7 +1357,8 @@ fn scan_history_directory(
     paths.sort();
 
     let connection = database.connect().map_err(|error| error.to_string())?;
-    let shadow = super::log_source_identity::enabled();
+    let generation_writer = super::log_source_identity::generation_writer_enabled();
+    let shadow = super::log_source_identity::enabled() || generation_writer;
     let mut planned = Vec::with_capacity(paths.len());
     for path in paths {
         let size = fs::metadata(&path)
@@ -1368,7 +1397,7 @@ fn scan_history_directory(
         files: planned.len(),
         inserted: 0,
     };
-    for (path, needs, shadow_current) in planned {
+    for (path, mut needs, shadow_current) in planned {
         if let Some((size, cursors)) = shadow_current {
             use super::log_source_identity::Scanner;
             let scanners = [
@@ -1379,7 +1408,7 @@ fn scan_history_directory(
             ];
             let idle: Vec<_> = scanners
                 .into_iter()
-                .filter(|(_, offset)| *offset == size)
+                .filter(|(_, offset)| generation_writer || *offset == size)
                 .collect();
             if !idle.is_empty() {
                 let mut file = File::open(&path).map_err(|e| e.to_string())?;
@@ -1387,7 +1416,7 @@ fn scan_history_directory(
                 let _guard = database.writer_guard();
                 let mut connection = database.connect().map_err(|e| e.to_string())?;
                 let transaction = connection.transaction().map_err(|e| e.to_string())?;
-                super::log_source_identity::observe_idle_scans(
+                let observed = super::log_source_identity::observe_idle_scans(
                     &transaction,
                     &mut file,
                     &path.display().to_string(),
@@ -1396,6 +1425,17 @@ fn scan_history_directory(
                     &idle,
                 )?;
                 transaction.commit().map_err(|e| e.to_string())?;
+                if generation_writer {
+                    for (scanner, offset) in observed {
+                        let needed = offset < actual_size;
+                        match scanner {
+                            Scanner::History => needs.history = needed,
+                            Scanner::Experience => needs.experience = needed,
+                            Scanner::Deaths => needs.deaths = needed,
+                            Scanner::Damage => needs.damage = needed,
+                        }
+                    }
+                }
             }
         }
         if !needs.any() {
@@ -1515,13 +1555,32 @@ fn begin_scan_shadow(
     offset: u64,
     scanner: super::log_source_identity::Scanner,
 ) -> Result<Option<super::log_source_identity::ScanObservation>, String> {
-    if !super::log_source_identity::enabled() {
+    let generation_writer = super::log_source_identity::generation_writer_enabled();
+    if !super::log_source_identity::enabled() && !generation_writer {
         return Ok(None);
     }
     let observation = super::log_source_identity::observe_scan(
         connection, file, source, character, size, scanner, offset,
     )?;
-    Ok(observation.agrees(offset).then_some(observation))
+    Ok((generation_writer || observation.agrees(offset)).then_some(observation))
+}
+
+fn scan_identity(
+    source: &mut String,
+    offset: &mut u64,
+    observation: Option<&super::log_source_identity::ScanObservation>,
+) -> bool {
+    if !super::log_source_identity::generation_writer_enabled() {
+        return false;
+    }
+    if let Some(observation) = observation {
+        let changed = *offset != observation.offset || *source != observation.event_key;
+        *offset = observation.offset;
+        source.clone_from(&observation.event_key);
+        changed
+    } else {
+        false
+    }
 }
 
 fn finish_scan_shadow(
@@ -1538,7 +1597,7 @@ fn finish_scan_shadow(
 
 fn scan_history_batch(database: &Database, path: &Path, end: u64) -> Result<(usize, bool), String> {
     let character = character_from_log(path).unwrap_or_else(|| "Unknown".into());
-    let source = path.display().to_string();
+    let mut source = path.display().to_string();
     let mut file = File::open(path).map_err(|error| error.to_string())?;
     let size = file.metadata().map_err(|error| error.to_string())?.len();
     let _writer_guard = database.writer_guard();
@@ -1554,7 +1613,10 @@ fn scan_history_batch(database: &Database, path: &Path, end: u64) -> Result<(usi
         .unwrap_or(0);
     let mut line_offset = if size < saved_offset { 0 } else { saved_offset };
     let end = end.min(size);
-    if line_offset >= end && !super::log_source_identity::enabled() {
+    if line_offset >= end
+        && !super::log_source_identity::enabled()
+        && !super::log_source_identity::generation_writer_enabled()
+    {
         return Ok((0, false));
     }
     let transaction = connection
@@ -1569,6 +1631,7 @@ fn scan_history_batch(database: &Database, path: &Path, end: u64) -> Result<(usi
         line_offset,
         super::log_source_identity::Scanner::History,
     )?;
+    scan_identity(&mut source, &mut line_offset, shadow.as_ref());
     if line_offset >= end {
         transaction.commit().map_err(|e| e.to_string())?;
         return Ok((0, false));
@@ -1632,7 +1695,7 @@ fn scan_history_batch(database: &Database, path: &Path, end: u64) -> Result<(usi
 fn scan_experience_backfill_file(database: &Database, path: &Path) -> Result<usize, String> {
     let mut unused_group = HashSet::new();
     drain_history_batches(database, path, |end| {
-        scan_experience_backfill_batch(database, path, &mut unused_group, false, end)
+        scan_experience_backfill_batch(database, path, &mut unused_group, false, end, None)
     })
 }
 
@@ -1640,10 +1703,11 @@ fn scan_experience_backfill_file_with_group(
     database: &Database,
     path: &Path,
     group: &mut HashSet<String>,
+    expected_source: Option<&str>,
 ) -> Result<usize, String> {
     let end = fs::metadata(path).map_err(|error| error.to_string())?.len();
     let before = group.clone();
-    let result = scan_experience_backfill_batch(database, path, group, true, end);
+    let result = scan_experience_backfill_batch(database, path, group, true, end, expected_source);
     if result.is_err() {
         *group = before;
     }
@@ -1656,9 +1720,10 @@ fn scan_experience_backfill_batch(
     historical_group: &mut HashSet<String>,
     track_group: bool,
     end: u64,
+    expected_source: Option<&str>,
 ) -> Result<(usize, bool), String> {
     let character = character_from_log(path).unwrap_or_else(|| "Unknown".into());
-    let source = path.display().to_string();
+    let mut source = path.display().to_string();
     let mut file = File::open(path).map_err(|error| error.to_string())?;
     let size = file.metadata().map_err(|error| error.to_string())?.len();
     let _writer_guard = database.writer_guard();
@@ -1674,7 +1739,10 @@ fn scan_experience_backfill_batch(
         .unwrap_or(0);
     let mut line_offset = if size < saved_offset { 0 } else { saved_offset };
     let end = end.min(size);
-    if line_offset >= end && !super::log_source_identity::enabled() {
+    if line_offset >= end
+        && !super::log_source_identity::enabled()
+        && !super::log_source_identity::generation_writer_enabled()
+    {
         return Ok((0, false));
     }
     let transaction = connection
@@ -1689,6 +1757,10 @@ fn scan_experience_backfill_batch(
         line_offset,
         super::log_source_identity::Scanner::Experience,
     )?;
+    scan_identity(&mut source, &mut line_offset, shadow.as_ref());
+    if expected_source.is_some_and(|expected| expected != source) {
+        return Err("Log generation changed during experience rebuild; retry the rebuild".into());
+    }
     if line_offset >= end {
         transaction.commit().map_err(|e| e.to_string())?;
         return Ok((0, false));
@@ -1812,7 +1884,7 @@ fn scan_death_report_batch(
     const CONTEXT_LINES: usize = 30;
 
     let character = character_from_log(path).unwrap_or_else(|| "Unknown".into());
-    let source = path.display().to_string();
+    let mut source = path.display().to_string();
     let mut file = File::open(path).map_err(|error| error.to_string())?;
     let size = file.metadata().map_err(|error| error.to_string())?.len();
     let _writer_guard = database.writer_guard();
@@ -1836,7 +1908,10 @@ fn scan_death_report_batch(
         context.pop_front();
     }
     let end = end.min(size);
-    if line_offset >= end && !super::log_source_identity::enabled() {
+    if line_offset >= end
+        && !super::log_source_identity::enabled()
+        && !super::log_source_identity::generation_writer_enabled()
+    {
         return Ok((0, false));
     }
     let transaction = connection
@@ -1851,6 +1926,22 @@ fn scan_death_report_batch(
         line_offset,
         super::log_source_identity::Scanner::Deaths,
     )?;
+    if scan_identity(&mut source, &mut line_offset, shadow.as_ref()) {
+        // Context is valid only at the canonical generation's committed offset.
+        let raw_context = transaction.query_row(
+            "SELECT context_json FROM death_report_scan_cursors WHERE source_file=? AND byte_offset=?",
+            params![source,line_offset],
+            |row| row.get::<_, String>(0),
+        ).optional().map_err(|error| error.to_string())?;
+        context = VecDeque::from(
+            raw_context
+                .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+                .unwrap_or_default(),
+        );
+        while context.len() > CONTEXT_LINES {
+            context.pop_front();
+        }
+    }
     if line_offset >= end {
         transaction.commit().map_err(|e| e.to_string())?;
         return Ok((0, false));
@@ -1982,7 +2073,7 @@ fn scan_damage_batch(
     mut dot_tracker: Option<&mut DotTracker>,
 ) -> Result<(usize, bool), String> {
     let character = character_from_log(path).unwrap_or_else(|| "Unknown".into());
-    let source = path.display().to_string();
+    let mut source = path.display().to_string();
     let mut file = File::open(path).map_err(|error| error.to_string())?;
     let size = file.metadata().map_err(|error| error.to_string())?.len();
     let _writer_guard = database.writer_guard();
@@ -1998,7 +2089,10 @@ fn scan_damage_batch(
         .unwrap_or(0);
     let mut line_offset = if size < saved_offset { 0 } else { saved_offset };
     let end = end.min(size);
-    if line_offset >= end && !super::log_source_identity::enabled() {
+    if line_offset >= end
+        && !super::log_source_identity::enabled()
+        && !super::log_source_identity::generation_writer_enabled()
+    {
         return Ok((0, false));
     }
     let transaction = connection
@@ -2013,9 +2107,17 @@ fn scan_damage_batch(
         line_offset,
         super::log_source_identity::Scanner::Damage,
     )?;
+    scan_identity(&mut source, &mut line_offset, shadow.as_ref());
     if line_offset >= end {
         transaction.commit().map_err(|e| e.to_string())?;
         return Ok((0, false));
+    }
+    if super::log_source_identity::generation_writer_enabled() {
+        if let (Some(observation), Some(tracker)) = (&shadow, dot_tracker.as_deref_mut()) {
+            let state =
+                super::log_source_identity::load_damage_boundary(&transaction, observation)?;
+            tracker.restore_shadow_boundary(observation.id, line_offset, state.as_deref())?;
+        }
     }
     file.seek(SeekFrom::Start(line_offset))
         .map_err(|error| error.to_string())?;
@@ -2243,6 +2345,17 @@ fn scan_damage_batch(
         }
     }
 
+    if super::log_source_identity::generation_writer_enabled() {
+        if let (Some(observation), Some(tracker)) = (&shadow, dot_tracker) {
+            let state = tracker.save_shadow_boundary(observation.id, line_offset)?;
+            super::log_source_identity::save_damage_boundary(
+                &transaction,
+                observation,
+                line_offset,
+                state.as_deref(),
+            )?;
+        }
+    }
     finish_scan_shadow(
         &transaction,
         shadow,
@@ -2723,7 +2836,7 @@ fn record_incoming_damage_event_impl(
         connection
             .prepare_cached(
                 "UPDATE damage_encounters
-                 SET last_damage_at=?,last_source_offset=MAX(last_source_offset,?)
+                 SET last_damage_at=MAX(last_damage_at,?),last_source_offset=MAX(last_source_offset,?)
                  WHERE id=?",
             )
             .map_err(|error| error.to_string())?
@@ -2959,7 +3072,7 @@ fn record_damage_event_impl(
         connection
             .prepare_cached(
                 "UPDATE damage_encounters SET
-                    last_damage_at=?,last_source_offset=?,
+                    last_damage_at=MAX(last_damage_at,?),last_source_offset=MAX(last_source_offset,?),
                     total_damage=total_damage+?,melee_damage=melee_damage+?,
                     spell_damage=spell_damage+?,hit_count=hit_count+1,max_hit=MAX(max_hit,?)
                  WHERE id=?",

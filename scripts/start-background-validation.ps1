@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet("Frontend", "Full", "Standalone", "All", "Smoke", "SpellCatalogLive", "IngestionBenchmark")]
+    [ValidateSet("Frontend", "Rust", "Full", "Standalone", "All", "Smoke", "SpellCatalogLive", "IngestionBenchmark")]
     [string]$Mode = "Full",
     [ValidateRange(1, 4)]
     [int]$Jobs = 2,

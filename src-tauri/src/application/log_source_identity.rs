@@ -409,6 +409,7 @@ impl Scanner {
 pub(super) struct ScanObservation {
     pub id: i64,
     pub offset: u64,
+    pub event_key: String,
     scanner: Scanner,
     prefix: Vec<u8>,
     tail: VecDeque<u8>,
@@ -496,10 +497,11 @@ fn observe_scanner_cursor(
         start
     };
     let key_agrees = generation.event_key.as_deref() == Some(path);
-    if !key_agrees {
+    let generation_writer = generation_writer_enabled();
+    if !generation_writer && !key_agrees {
         record_key_mismatch(connection, generation.id)?;
     }
-    if offset != legacy_offset || !key_agrees {
+    if !generation_writer && (offset != legacy_offset || !key_agrees) {
         connection.execute("UPDATE log_source_scanner_cursors SET mismatch_count=mismatch_count+1 WHERE source_id=? AND scanner=?",params![generation.id,scanner.key()]).map_err(|e|e.to_string())?;
     }
     let mut prefix = if offset <= generation.verified_offset {
@@ -511,6 +513,10 @@ fn observe_scanner_cursor(
     Ok(ScanObservation {
         id: generation.id,
         offset,
+        event_key: generation
+            .event_key
+            .clone()
+            .ok_or("missing generation event key")?,
         scanner,
         prefix,
         tail: VecDeque::with_capacity(CHECKPOINT_BYTES),
@@ -548,12 +554,15 @@ pub(super) fn observe_idle_scans(
     character: &str,
     size: u64,
     scanners: &[(Scanner, u64)],
-) -> Result<(), String> {
+) -> Result<Vec<(Scanner, u64)>, String> {
     let generation = resolve_generation(connection, file, path, character, size)?;
+    let mut offsets = Vec::with_capacity(scanners.len());
     for (scanner, offset) in scanners {
-        observe_scanner_cursor(connection, file, &generation, path, size, *scanner, *offset)?;
+        let observation =
+            observe_scanner_cursor(connection, file, &generation, path, size, *scanner, *offset)?;
+        offsets.push((*scanner, observation.offset));
     }
-    Ok(())
+    Ok(offsets)
 }
 
 fn advance_scan_fingerprint(
@@ -590,6 +599,37 @@ pub(super) fn commit_scan(
 /// the historical fingerprint still represents observed physical bytes.
 pub(super) fn rewind_scanner(connection: &Connection, scanner: Scanner) -> Result<(), String> {
     connection.execute("UPDATE log_source_scanner_cursors SET byte_offset=0,bootstrap_offset=0 WHERE scanner=?",[scanner.key()]).map_err(|e|e.to_string())?;
+    if matches!(scanner, Scanner::Damage) {
+        connection
+            .execute("DELETE FROM log_source_damage_boundaries", [])
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+pub(super) fn load_damage_boundary(
+    connection: &Connection,
+    observation: &ScanObservation,
+) -> Result<Option<String>, String> {
+    connection.query_row("SELECT boundary_state FROM log_source_damage_boundaries WHERE source_id=? AND byte_offset=?",params![observation.id,observation.offset],|row|row.get(0)).optional().map_err(|e|e.to_string())
+}
+
+pub(super) fn save_damage_boundary(
+    connection: &Connection,
+    observation: &ScanObservation,
+    end: u64,
+    state: Option<&str>,
+) -> Result<(), String> {
+    if let Some(state) = state {
+        connection.execute("INSERT INTO log_source_damage_boundaries(source_id,byte_offset,boundary_state) VALUES(?,?,?) ON CONFLICT(source_id) DO UPDATE SET byte_offset=excluded.byte_offset,boundary_state=excluded.boundary_state",params![observation.id,end,state]).map_err(|e|e.to_string())?;
+    } else {
+        connection
+            .execute(
+                "DELETE FROM log_source_damage_boundaries WHERE source_id=?",
+                [observation.id],
+            )
+            .map_err(|e| e.to_string())?;
+    }
     Ok(())
 }
 

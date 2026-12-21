@@ -206,3 +206,19 @@ Matched 210,000-line live / 100,000-line history mixed-writer benchmark:
 | Max writer hold | 53.5 ms | 69.1 ms |
 
 All exact persisted oracles passed in both modes with zero final backlog or duplicate events. The enabled live generation cursor was 14,190,000 bytes and the shadow history cursor 5,700,000 bytes with no disagreements. No sustained throughput regression at the tested offered rate; service throughput was 1.3% lower and the longest writer hold increased within the 75 ms target. [Raw paired measurements](live-generation-writer-benchmark-2026-12-20.json). This is not a claim of zero overhead, full historical writer readiness, or approval to activate against the primary database.
+
+### Canonical historical scanner and replay boundary checkpoint (schema 64)
+
+Checkpoint `pre-canonical-history-reader-2026-12-20` / `0b89d3c`. The test-only generation writer now routes all four historical cursors and XP group rebuilds to the correct immutable namespace, detects same-size replacements in directory reconciliation, and skips already-processed aliases during group rebuilds. Historical damage state is independent of the live cursor and persists transactionally across restart. The expanded overlap oracle initially uncovered duplicate encounters and damage overcounts when the historical scanner had already closed the fight; the shared encounter allocation now uses a bounded indexed range lookup, and incoming/outgoing updates retain monotonic last damage time and source offset. The regression test verifies two 375-damage fights and exact loot, XP, CH, death and group context counts in both processing orders, including a duplicate hard-link alias. A separate test injects a historical scanner cursor persistence failure during pending-proc recovery and proves retry parity. Full validation: 296 Rust, 228 frontend, formatting, strict Clippy, production TypeScript and standalone build passed at 17:51 Mountain time. A focused Rust mode was added to the existing hidden validation launcher.
+
+Two same-binary pairs (opposite order) measured canonical live **and** historical writers versus legacy, at 5,000 offered lines/sec, 210,000 live lines and 100,000 competing historical rows per run:
+
+| Metric | Legacy 1 | Canonical 1 | Canonical 2 | Legacy 2 |
+|---|---:|---:|---:|---:|
+| Wall lines/sec | 5,001.49 | 4,998.55 | 4,997.61 | 5,001.37 |
+| Service lines/sec | 7,359.74 | 7,159.46 | 7,147.75 | 7,314.37 |
+| Append p95 | 42.2 ms | 57.2 ms | 61.3 ms | 46.5 ms |
+| Append p99 | 67.3 ms | 82.5 ms | 83.0 ms | 71.8 ms |
+| Max writer hold | 53.8 ms | 51.5 ms | 62.2 ms | 48.4 ms |
+
+All four runs matched every persisted oracle, zero losses/duplicates/final backlog, and the canonical generation/scan offsets agreed. The legacy control is comparable to or better than the previous schema-63 control. Although offered throughput is sustained, the repeatable canonical latency increase and roughly 2.6% service throughput loss are a real performance gate; do not activate. [Raw results](canonical-scanner-benchmark-2026-12-20.json). The legacy mode and previous rollback checkpoint remain available. Next optimization: remove the redundant physical live cursor update in canonical mode, since the generation cursor is already transactional and the diagnostic active offset is separate. Persistent activation/restore coordination and endurance remain open.
