@@ -98,6 +98,28 @@ fn scalar(connection: &Connection, sql: &str) -> i64 {
     connection.query_row(sql, [], |row| row.get(0)).unwrap()
 }
 
+// Only a newly-created disposable fixture may opt in. Persist the mode, then
+// reopen before any writer starts so restart, copy and thread tests exercise
+// the same database-scoped choice rather than a process flag.
+fn open_fixture_database(path: &std::path::Path, canonical: bool) -> Database {
+    assert!(!path.exists());
+    let database = Database::open(path).unwrap();
+    database.migrate().unwrap();
+    if !canonical {
+        return database;
+    }
+    database
+        .connect()
+        .unwrap()
+        .execute(
+            "UPDATE log_source_identity_mode SET mode='canonical' WHERE singleton=1",
+            [],
+        )
+        .unwrap();
+    drop(database);
+    Database::open(path).unwrap()
+}
+
 fn fixture_tracker(directory: &std::path::Path) -> DotTracker {
     let spell_path = directory.join("spells.db");
     let catalog = SpellCatalog::open(&spell_path).unwrap();
@@ -108,6 +130,135 @@ fn fixture_tracker(directory: &std::path::Path) -> DotTracker {
            VALUES('One Hundred Blows','fixture','Someone begins to spin from one hundred blows.','direct',120,'fixture');"
     ).unwrap();
     DotTracker::new(catalog)
+}
+
+#[test]
+#[ignore = "opt-in suppression range lookup benchmark; disposable database"]
+fn suppression_range_lookup_benchmark() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = open_fixture_database(&directory.path().join("loot.db"), false);
+    let db = database.connect().unwrap();
+    db.execute_batch("WITH RECURSIVE nums(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM nums WHERE n<142858)
+        INSERT INTO damage_encounters(character_name,mob_name,started_at,last_damage_at,outcome,source_file,first_source_offset,last_source_offset,is_protected)
+        SELECT 'Tester','Target','2026-09-05 10:00:00','2026-09-05 10:00:05','slain','fixture',n*10,n*10+5,n%1000=0 FROM nums;
+        WITH RECURSIVE nums(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM nums WHERE n<100000)
+        INSERT INTO purged_damage_encounter_ranges(source_file,first_source_offset,last_source_offset,character_name,mob_name,started_at)
+        SELECT 'fixture',n*10,n*10+5,'Tester','Target','2026-09-05 10:00:00' FROM nums;
+        INSERT INTO purged_damage_encounter_ranges(source_file,first_source_offset,last_source_offset,character_name,mob_name,started_at)
+        VALUES('fixture',1420011,1420019,'Tester','Target','2026-09-05 10:00:00');").unwrap();
+    let query = |sql: &str, offset: i64| {
+        db.prepare(sql)
+            .unwrap()
+            .query_map(
+                rusqlite::params!["fixture", offset, "fixture", offset],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    let plan = |sql: &str| {
+        db.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap()
+            .query_map(
+                rusqlite::params!["fixture", 1420000, "fixture", 1420000],
+                |row| row.get::<_, String>(3),
+            )
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    let old = super::SUPPRESSED_COMBAT_RANGES_SQL;
+    let old_plan = plan(old);
+    let expected = query(old, 1420000);
+    let retained_history = query(old, 999950);
+    assert_eq!(expected, vec![(1420000, 1420005), (1420011, 1420019)]);
+    let samples = |sql: &str| {
+        (0..20)
+            .map(|_| {
+                let t = Instant::now();
+                assert_eq!(query(sql, 1420000), expected);
+                t.elapsed().as_secs_f64() * 1000.0
+            })
+            .collect::<Vec<_>>()
+    };
+    let old_ms = samples(old);
+    // Test the candidate indexes only on this disposable database. Ordinary
+    // unprotected encounters never produce an entry in the partial index.
+    db.execute_batch("CREATE INDEX idx_bench_protected_ranges ON damage_encounters(source_file,last_source_offset,first_source_offset) WHERE is_protected=1;
+        CREATE INDEX idx_bench_purged_range_end ON purged_damage_encounter_ranges(source_file,last_source_offset,first_source_offset);").unwrap();
+    let new = old
+        .replace(
+            "FROM purged_damage_encounter_ranges",
+            "FROM purged_damage_encounter_ranges INDEXED BY idx_bench_purged_range_end",
+        )
+        .replace(
+            "FROM damage_encounters",
+            "FROM damage_encounters INDEXED BY idx_bench_protected_ranges",
+        );
+    let new_plan = plan(&new);
+    let new_ms = samples(&new);
+    assert_eq!(query(&new, 999950), retained_history);
+    println!(
+        "SUPPRESSION_RANGE_BENCHMARK_JSON {}",
+        json!({"encounters":142858,"purgedRanges":100001,"matchedRanges":expected,"oldPlan":old_plan,"newPlan":new_plan,"oldMs":old_ms,"newMs":new_ms})
+    );
+}
+
+#[test]
+fn reused_fixture_connection_releases_failed_transaction_and_retries_exactly() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = open_fixture_database(&directory.path().join("loot.db"), false);
+    let log = directory.path().join("eqlog_Tester_P1999Green.txt");
+    let content = fixture(0, 1, true);
+    fs::write(&log, content.as_bytes()).unwrap();
+    let mut tracker = fixture_tracker(directory.path());
+    let mut offsets = HashMap::from([(log.clone(), 0)]);
+    let mut mobs = HashMap::new();
+    let mut writer = database.connect().unwrap();
+    writer.execute_batch("CREATE TRIGGER fixture_cursor_failure BEFORE INSERT ON live_log_cursors BEGIN SELECT RAISE(ABORT,'fixture failure'); END;").unwrap();
+    assert!(super::process_log_internal_session(
+        &database,
+        &log,
+        &mut offsets,
+        &mut mobs,
+        Some(&mut tracker),
+        false,
+        Some(&mut writer)
+    )
+    .is_err());
+    assert!(writer.is_autocommit());
+    assert_eq!(offsets[&log], 0);
+    assert_eq!(scalar(&writer, "SELECT COUNT(*) FROM damage_events"), 0);
+    writer
+        .execute_batch("DROP TRIGGER fixture_cursor_failure;")
+        .unwrap();
+    while offsets[&log] < content.len() as u64 {
+        let before = offsets[&log];
+        super::process_log_internal_session(
+            &database,
+            &log,
+            &mut offsets,
+            &mut mobs,
+            Some(&mut tracker),
+            false,
+            Some(&mut writer),
+        )
+        .unwrap();
+        assert!(writer.is_autocommit());
+        assert!(offsets[&log] > before);
+    }
+    assert_eq!(
+        scalar(&writer, "SELECT SUM(damage) FROM damage_events"),
+        375
+    );
+    assert_eq!(scalar(&writer, "SELECT COUNT(*) FROM damage_events"), 6);
+    assert_eq!(scalar(&writer, "SELECT COUNT(*) FROM proc_occurrences"), 1);
+    assert_eq!(scalar(&writer, "SELECT COUNT(*) FROM loot_drops"), 1);
+    assert_eq!(
+        scalar(&writer, "SELECT byte_offset FROM live_log_cursors"),
+        content.len() as i64
+    );
 }
 
 #[test]
@@ -258,16 +409,10 @@ fn raid_combat_text(start: NaiveDateTime, first: usize, count: usize, rate: usiz
 #[test]
 #[ignore = "opt-in 200-fighter concurrent chart/ingestion burst; disposable database"]
 fn raid_live_burst_with_chart_reads() {
-    if std::env::var("ELT_BENCH_GENERATION_WRITER").as_deref() == Ok("1") {
-        crate::application::log_source_identity::with_generation_writer_for_test(
-            run_raid_live_burst,
-        );
-    } else {
-        run_raid_live_burst()
-    }
+    run_raid_live_burst(std::env::var("ELT_BENCH_GENERATION_WRITER").as_deref() == Ok("1"));
 }
 
-fn run_raid_live_burst() {
+fn run_raid_live_burst(canonical: bool) {
     use std::sync::atomic::{AtomicBool, Ordering};
     struct SignalOnDrop<'a>(&'a AtomicBool);
     impl Drop for SignalOnDrop<'_> {
@@ -284,8 +429,7 @@ fn run_raid_live_burst() {
     let mut runs = Vec::new();
     for chart_reads in [false, true] {
         let dir = tempfile::tempdir().unwrap();
-        let database = Database::open(dir.path().join("loot.db")).unwrap();
-        database.migrate().unwrap();
+        let database = open_fixture_database(&dir.path().join("loot.db"), canonical);
         let db = database.connect().unwrap();
         db.execute(
             "INSERT INTO app_settings(key,value) VALUES('active_character','Tester')",
@@ -458,7 +602,7 @@ fn run_raid_live_burst() {
                 }
             }
         }
-        let run = json!({"chartReads":chart_reads,"weaponLookupIndex":weapon_lookup_index,"generationWriter":crate::application::log_source_identity::generation_writer_enabled(),"fighters":FIGHTERS,"prefillEvents":PREFILL,"burstEvents":BURST,"offeredLinesPerSecond":RATE,"drainSeconds":elapsed.as_secs_f64(),"wallLinesPerSecond":BURST as f64/elapsed.as_secs_f64(),"peakBacklogBytes":peak_backlog,"maxBatchMs":max_batch_ms,"chartSamples":chart_times.len(),"meterP95Ms":p95(0),"momentumP95Ms":p95(1),"globalP95Ms":p95(2),"shellReadMs":shell_read_ms,"fullReadMs":full_read_ms,"finalBacklogBytes":0,"totalDamage":expected*50});
+        let run = json!({"chartReads":chart_reads,"weaponLookupIndex":weapon_lookup_index,"generationWriter":crate::application::log_source_identity::generation_writer_enabled(&database),"fighters":FIGHTERS,"prefillEvents":PREFILL,"burstEvents":BURST,"offeredLinesPerSecond":RATE,"drainSeconds":elapsed.as_secs_f64(),"wallLinesPerSecond":BURST as f64/elapsed.as_secs_f64(),"peakBacklogBytes":peak_backlog,"maxBatchMs":max_batch_ms,"chartSamples":chart_times.len(),"meterP95Ms":p95(0),"momentumP95Ms":p95(1),"globalP95Ms":p95(2),"shellReadMs":shell_read_ms,"fullReadMs":full_read_ms,"finalBacklogBytes":0,"totalDamage":expected*50});
         println!("RAID_LIVE_BURST_PROGRESS {run}");
         runs.push(run);
     }
@@ -867,340 +1011,357 @@ fn scanner_cursor_and_fingerprint_rollback_with_legacy_transaction() {
 
 #[test]
 fn canonical_live_writer_recovers_replacement_alias_and_restart() {
-    crate::application::log_source_identity::with_generation_writer_for_test(|| {
-        let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("loot.db");
-        let database = Database::open(&db_path).unwrap();
-        database.migrate().unwrap();
-        let log = dir.path().join("eqlog_Tester_P1999Green.txt");
-        let rotated = dir.path().join("eqlog_Tester_P1999Green.txt.1");
-        let first = fixture(0, 1, true);
-        let second = fixture(1, 1, true);
-        assert_eq!(first.len(), second.len());
-        fs::write(&log, first.as_bytes()).unwrap();
-        let mut tracker = fixture_tracker(dir.path());
-        let mut offsets = HashMap::from([(log.clone(), 0)]);
-        let mut mobs = HashMap::new();
-        // A busy workstation can exhaust the transaction time budget even
-        // for one short fight. Drain bounded batches, but keep the exact
-        // cursor and event oracles below.
-        while offsets[&log] < first.len() as u64 {
-            let before = offsets[&log];
-            process_log_internal(&database, &log, &mut offsets, &mut mobs, Some(&mut tracker))
-                .unwrap();
-            assert!(offsets[&log] > before);
-        }
-        assert_eq!(offsets[&log], first.len() as u64);
-        let db = database.connect().unwrap();
-        assert_eq!(scalar(&db, "SELECT SUM(damage) FROM damage_events"), 375);
-        db.execute("UPDATE damage_encounters SET is_protected=1", [])
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("loot.db");
+    let database = open_fixture_database(&db_path, true);
+    let legacy = open_fixture_database(&dir.path().join("legacy.db"), false);
+    assert!(crate::application::log_source_identity::generation_writer_enabled(&database));
+    assert!(!crate::application::log_source_identity::generation_writer_enabled(&legacy));
+    std::thread::scope(|scope| {
+        let canonical = database.clone();
+        let legacy = legacy.clone();
+        scope
+            .spawn(move || {
+                assert!(
+                    crate::application::log_source_identity::generation_writer_enabled(&canonical)
+                );
+                assert!(
+                    !crate::application::log_source_identity::generation_writer_enabled(&legacy)
+                );
+            })
+            .join()
             .unwrap();
-        db.execute("INSERT INTO purged_damage_encounter_ranges(source_file,first_source_offset,last_source_offset,character_name,mob_name,started_at) VALUES(?,0,?,'Tester','a frost giant','2026-09-05 10:00:00')",rusqlite::params![log.display().to_string(),first.len()]).unwrap();
-        fs::rename(&log, &rotated).unwrap();
-        fs::write(&log, second.as_bytes()).unwrap();
-        let change =
-            process_log_internal(&database, &log, &mut offsets, &mut mobs, Some(&mut tracker))
-                .unwrap();
-        assert!(change.backlog);
-        assert_eq!(offsets[&log], 0);
-        assert_eq!(scalar(&db, "SELECT SUM(damage) FROM damage_events"), 375);
-        // Restart mid-proc in the new opaque namespace.
-        let split = second[..second.find("You crush a frost giant for 40").unwrap()]
-            .rfind('\n')
-            .unwrap()
-            + 1;
-        fs::write(&log, &second.as_bytes()[..split]).unwrap();
-        while offsets[&log] < split as u64 {
-            let before = offsets[&log];
-            process_log_internal(&database, &log, &mut offsets, &mut mobs, Some(&mut tracker))
-                .unwrap();
-            assert!(offsets[&log] > before);
-        }
-        assert_eq!(offsets[&log], split as u64);
-        // Resume the new namespace from an actual SQLite online backup, not
-        // merely from the same open file. Keep the original fixture untouched.
-        let recovery_path = dir.path().join("recovery.db");
-        let original_damage = scalar(&db, "SELECT SUM(damage) FROM damage_events");
-        let mut recovered = Connection::open(&recovery_path).unwrap();
-        rusqlite::backup::Backup::new(&db, &mut recovered)
-            .unwrap()
-            .run_to_completion(64, Duration::from_millis(1), None)
-            .unwrap();
-        drop(recovered);
-        drop(tracker);
-        drop(db);
-        drop(database);
-        fs::write(&log, second.as_bytes()).unwrap();
-        let database = Database::open(&recovery_path).unwrap();
-        database.migrate().unwrap();
-        let mut tracker =
-            DotTracker::new(SpellCatalog::open(dir.path().join("spells.db")).unwrap());
-        let cursor = super::initial_live_offset(&database, &log, second.len() as u64).unwrap();
-        let mut offsets = HashMap::from([(log.clone(), cursor), (rotated.clone(), 0)]);
-        let mut mobs = HashMap::new();
-        assert_eq!(cursor, split as u64);
-        let db = database.connect().unwrap();
-        let before = scalar(&db, "SELECT SUM(damage) FROM damage_events");
-        db.execute_batch("CREATE TRIGGER canonical_cursor_failure BEFORE UPDATE OF live_offset ON log_sources BEGIN SELECT RAISE(ABORT,'fixture failure'); END;").unwrap();
-        assert!(
-            process_log_internal(&database, &log, &mut offsets, &mut mobs, Some(&mut tracker))
-                .is_err()
-        );
-        assert_eq!(offsets[&log], cursor);
-        assert_eq!(scalar(&db, "SELECT SUM(damage) FROM damage_events"), before);
-        assert_eq!(
-            scalar(
-                &db,
-                "SELECT live_offset FROM log_sources ORDER BY id DESC LIMIT 1"
-            ),
-            cursor as i64
-        );
-        db.execute_batch("DROP TRIGGER canonical_cursor_failure;")
-            .unwrap();
-        while offsets[&log] < second.len() as u64 {
-            let before = offsets[&log];
-            process_log_internal(&database, &log, &mut offsets, &mut mobs, Some(&mut tracker))
-                .unwrap();
-            assert!(offsets[&log] > before);
-        }
-        assert_eq!(offsets[&log], second.len() as u64);
-        // Reading the original generation at its rotated alias must not
-        // reinsert events or inherit the current file's attribution state.
-        process_log_internal(
-            &database,
-            &rotated,
-            &mut offsets,
-            &mut mobs,
-            Some(&mut tracker),
-        )
-        .unwrap();
-        assert_eq!(offsets[&rotated], first.len() as u64);
-        let db = database.connect().unwrap();
-        for (sql, expected) in [
-            ("SELECT COUNT(*) FROM log_sources", 2),
-            ("SELECT COUNT(*) FROM live_log_cursors", 0),
-            ("SELECT COUNT(*) FROM damage_encounters", 2),
-            ("SELECT SUM(damage) FROM damage_events", 750),
-            ("SELECT COUNT(*) FROM damage_events", 12),
-            ("SELECT COUNT(*) FROM proc_occurrences", 2),
-            ("SELECT COUNT(*) FROM dot_applications", 2),
-            ("SELECT COUNT(*) FROM loot_drops", 2),
-            ("SELECT COUNT(*) FROM experience_gain_events", 2),
-            ("SELECT COUNT(*) FROM cleric_heal_calls", 2),
-            (
-                "SELECT SUM(key_mismatch_count) FROM log_source_event_keys",
-                0,
-            ),
-            ("SELECT SUM(mismatch_count) FROM log_sources", 0),
-        ] {
-            assert_eq!(scalar(&db, sql), expected, "{sql}");
-        }
-        let original = Connection::open(&db_path).unwrap();
-        assert_eq!(
-            scalar(&original, "SELECT SUM(damage) FROM damage_events"),
-            original_damage
-        );
-        assert_eq!(
-            scalar(
-                &original,
-                "SELECT live_offset FROM log_sources ORDER BY id DESC LIMIT 1"
-            ),
-            split as i64
-        );
-        for connection in [&original, &db] {
-            assert_eq!(
-                connection
-                    .query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))
-                    .unwrap(),
-                "ok"
-            );
-            assert_eq!(
-                scalar(connection, "SELECT COUNT(*) FROM pragma_foreign_key_check"),
-                0
-            );
-        }
     });
+    let log = dir.path().join("eqlog_Tester_P1999Green.txt");
+    let rotated = dir.path().join("eqlog_Tester_P1999Green.txt.1");
+    let first = fixture(0, 1, true);
+    let second = fixture(1, 1, true);
+    assert_eq!(first.len(), second.len());
+    fs::write(&log, first.as_bytes()).unwrap();
+    let mut tracker = fixture_tracker(dir.path());
+    let mut offsets = HashMap::from([(log.clone(), 0)]);
+    let mut mobs = HashMap::new();
+    // A busy workstation can exhaust the transaction time budget even
+    // for one short fight. Drain bounded batches, but keep the exact
+    // cursor and event oracles below.
+    while offsets[&log] < first.len() as u64 {
+        let before = offsets[&log];
+        process_log_internal(&database, &log, &mut offsets, &mut mobs, Some(&mut tracker)).unwrap();
+        assert!(offsets[&log] > before);
+    }
+    assert_eq!(offsets[&log], first.len() as u64);
+    let db = database.connect().unwrap();
+    assert_eq!(scalar(&db, "SELECT SUM(damage) FROM damage_events"), 375);
+    db.execute("UPDATE damage_encounters SET is_protected=1", [])
+        .unwrap();
+    db.execute("INSERT INTO purged_damage_encounter_ranges(source_file,first_source_offset,last_source_offset,character_name,mob_name,started_at) VALUES(?,0,?,'Tester','a frost giant','2026-09-05 10:00:00')",rusqlite::params![log.display().to_string(),first.len()]).unwrap();
+    fs::rename(&log, &rotated).unwrap();
+    fs::write(&log, second.as_bytes()).unwrap();
+    let change =
+        process_log_internal(&database, &log, &mut offsets, &mut mobs, Some(&mut tracker)).unwrap();
+    assert!(change.backlog);
+    assert_eq!(offsets[&log], 0);
+    assert_eq!(scalar(&db, "SELECT SUM(damage) FROM damage_events"), 375);
+    // Restart mid-proc in the new opaque namespace.
+    let split = second[..second.find("You crush a frost giant for 40").unwrap()]
+        .rfind('\n')
+        .unwrap()
+        + 1;
+    fs::write(&log, &second.as_bytes()[..split]).unwrap();
+    while offsets[&log] < split as u64 {
+        let before = offsets[&log];
+        process_log_internal(&database, &log, &mut offsets, &mut mobs, Some(&mut tracker)).unwrap();
+        assert!(offsets[&log] > before);
+    }
+    assert_eq!(offsets[&log], split as u64);
+    // Resume the new namespace from an actual SQLite online backup, not
+    // merely from the same open file. Keep the original fixture untouched.
+    let recovery_path = dir.path().join("recovery.db");
+    let original_damage = scalar(&db, "SELECT SUM(damage) FROM damage_events");
+    let mut recovered = Connection::open(&recovery_path).unwrap();
+    rusqlite::backup::Backup::new(&db, &mut recovered)
+        .unwrap()
+        .run_to_completion(64, Duration::from_millis(1), None)
+        .unwrap();
+    drop(recovered);
+    drop(tracker);
+    drop(db);
+    drop(database);
+    fs::write(&log, second.as_bytes()).unwrap();
+    let database = Database::open(&recovery_path).unwrap();
+    database.migrate().unwrap();
+    assert!(crate::application::log_source_identity::generation_writer_enabled(&database));
+    let mut tracker = DotTracker::new(SpellCatalog::open(dir.path().join("spells.db")).unwrap());
+    let cursor = super::initial_live_offset(&database, &log, second.len() as u64).unwrap();
+    let mut offsets = HashMap::from([(log.clone(), cursor), (rotated.clone(), 0)]);
+    let mut mobs = HashMap::new();
+    assert_eq!(cursor, split as u64);
+    let db = database.connect().unwrap();
+    let before = scalar(&db, "SELECT SUM(damage) FROM damage_events");
+    db.execute_batch("CREATE TRIGGER canonical_cursor_failure BEFORE UPDATE OF live_offset ON log_sources BEGIN SELECT RAISE(ABORT,'fixture failure'); END;").unwrap();
+    assert!(
+        process_log_internal(&database, &log, &mut offsets, &mut mobs, Some(&mut tracker)).is_err()
+    );
+    assert_eq!(offsets[&log], cursor);
+    assert_eq!(scalar(&db, "SELECT SUM(damage) FROM damage_events"), before);
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT live_offset FROM log_sources ORDER BY id DESC LIMIT 1"
+        ),
+        cursor as i64
+    );
+    db.execute_batch("DROP TRIGGER canonical_cursor_failure;")
+        .unwrap();
+    while offsets[&log] < second.len() as u64 {
+        let before = offsets[&log];
+        process_log_internal(&database, &log, &mut offsets, &mut mobs, Some(&mut tracker)).unwrap();
+        assert!(offsets[&log] > before);
+    }
+    assert_eq!(offsets[&log], second.len() as u64);
+    // Reading the original generation at its rotated alias must not
+    // reinsert events or inherit the current file's attribution state.
+    process_log_internal(
+        &database,
+        &rotated,
+        &mut offsets,
+        &mut mobs,
+        Some(&mut tracker),
+    )
+    .unwrap();
+    assert_eq!(offsets[&rotated], first.len() as u64);
+    let db = database.connect().unwrap();
+    for (sql, expected) in [
+        ("SELECT COUNT(*) FROM log_sources", 2),
+        ("SELECT COUNT(*) FROM live_log_cursors", 0),
+        ("SELECT COUNT(*) FROM damage_encounters", 2),
+        ("SELECT SUM(damage) FROM damage_events", 750),
+        ("SELECT COUNT(*) FROM damage_events", 12),
+        ("SELECT COUNT(*) FROM proc_occurrences", 2),
+        ("SELECT COUNT(*) FROM dot_applications", 2),
+        ("SELECT COUNT(*) FROM loot_drops", 2),
+        ("SELECT COUNT(*) FROM experience_gain_events", 2),
+        ("SELECT COUNT(*) FROM cleric_heal_calls", 2),
+        (
+            "SELECT SUM(key_mismatch_count) FROM log_source_event_keys",
+            0,
+        ),
+        ("SELECT SUM(mismatch_count) FROM log_sources", 0),
+    ] {
+        assert_eq!(scalar(&db, sql), expected, "{sql}");
+    }
+    let original = Connection::open(&db_path).unwrap();
+    assert_eq!(
+        scalar(&original, "SELECT SUM(damage) FROM damage_events"),
+        original_damage
+    );
+    assert_eq!(
+        scalar(
+            &original,
+            "SELECT live_offset FROM log_sources ORDER BY id DESC LIMIT 1"
+        ),
+        split as i64
+    );
+    for connection in [&original, &db] {
+        assert_eq!(
+            connection
+                .query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))
+                .unwrap(),
+            "ok"
+        );
+        assert_eq!(
+            scalar(connection, "SELECT COUNT(*) FROM pragma_foreign_key_check"),
+            0
+        );
+    }
 }
 
 #[test]
 fn canonical_scanners_reconcile_rotated_history_and_rebuild_group_context() {
-    crate::application::log_source_identity::with_generation_writer_for_test(|| {
-        for history_first in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
-            let database = Database::open(dir.path().join("loot.db")).unwrap();
-            database.migrate().unwrap();
-            let log = dir.path().join("eqlog_Tester_P1999Green.txt");
-            let rotated = dir.path().join("eqlog_Tester_P1999Green.txt.1");
-            let alias = dir.path().join("eqlog_Tester_P1999Green.txt.2");
-            let mut first = fixture(0, 1, true);
-            first.push_str("[Sat Sep  5 10:00:14 2026] You have been slain by a frost giant!\n");
-            let mut second = fixture(1, 1, true);
-            second.push_str("[Sat Sep  5 10:00:34 2026] You have been slain by a frost giant!\n");
-            assert_eq!(first.len(), second.len());
-            fs::write(&log, first.as_bytes()).unwrap();
-            let mut live_tracker = fixture_tracker(dir.path());
-            let mut offsets = HashMap::from([(log.clone(), 0)]);
-            let mut mobs = HashMap::new();
-            let scan_full = || {
-                let mut history_tracker =
-                    DotTracker::new(SpellCatalog::open(dir.path().join("spells.db")).unwrap());
-                super::scan_history_file(&database, &log).unwrap();
-                super::scan_experience_backfill_file(&database, &log).unwrap();
-                super::scan_death_report_file(&database, &log).unwrap();
-                super::scan_damage_file_with_dots(&database, &log, &mut history_tracker).unwrap();
-            };
-            if history_first {
-                scan_full();
-            }
-            process_log_internal(
-                &database,
-                &log,
-                &mut offsets,
-                &mut mobs,
-                Some(&mut live_tracker),
-            )
-            .unwrap();
-            if !history_first {
-                scan_full();
-            }
-            fs::rename(&log, &rotated).unwrap();
-            fs::hard_link(&rotated, &alias).unwrap();
-            fs::write(&log, second.as_bytes()).unwrap();
-            // All physical-path legacy cursors are already at this size.
-            // The directory pass must still find and scan the new generation.
-            super::scan_history_directory(&database, dir.path()).unwrap();
-            let db = database.connect().unwrap();
-            assert_eq!(scalar(&db, "SELECT COUNT(*) FROM log_sources"), 2);
-            assert_eq!(
-                scalar(&db, "SELECT COUNT(*) FROM log_source_scanner_cursors"),
-                8
-            );
-            assert_eq!(
-                scalar(
-                    &db,
-                    "SELECT MIN(byte_offset) FROM log_source_scanner_cursors"
-                ),
-                second.len() as i64
-            );
-            assert_eq!(scalar(&db, "SELECT COUNT(*) FROM death_reports"), 2);
-            assert_eq!(scalar(&db, "SELECT COUNT(*) FROM activity_loot_history"), 2);
-            assert_eq!(
-                scalar(&db, "SELECT COUNT(*) FROM experience_gain_events"),
-                2
-            );
-            let change = process_log_internal(
-                &database,
-                &log,
-                &mut offsets,
-                &mut mobs,
-                Some(&mut live_tracker),
-            )
-            .unwrap();
-            assert!(change.backlog);
-            process_log_internal(
-                &database,
-                &log,
-                &mut offsets,
-                &mut mobs,
-                Some(&mut live_tracker),
-            )
-            .unwrap();
-            let rows = db.prepare("SELECT encounter_id,source_file,source_offset,attack_kind,damage,attacker_name,happened_at FROM damage_events ORDER BY id").unwrap().query_map([],|row|Ok((row.get::<_,i64>(0)?,row.get::<_,String>(1)?,row.get::<_,i64>(2)?,row.get::<_,String>(3)?,row.get::<_,i64>(4)?,row.get::<_,String>(5)?,row.get::<_,String>(6)?))).unwrap().collect::<Result<Vec<_>,_>>().unwrap();
-            assert_eq!(
-                scalar(&db, "SELECT SUM(damage) FROM damage_events"),
-                750,
-                "{rows:?}"
-            );
-            let encounters = db.prepare("SELECT id,source_file,mob_name,first_source_offset,last_source_offset,outcome,total_damage FROM damage_encounters ORDER BY id").unwrap().query_map([],|row|Ok((row.get::<_,i64>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,i64>(3)?,row.get::<_,i64>(4)?,row.get::<_,String>(5)?,row.get::<_,i64>(6)?))).unwrap().collect::<Result<Vec<_>,_>>().unwrap();
-            assert_eq!(encounters.len(), 2, "{encounters:?}");
-            assert!(
-                encounters
-                    .iter()
-                    .all(|entry| entry.5 == "slain" && entry.6 == 375),
-                "{encounters:?}"
-            );
-            assert_eq!(scalar(&db, "SELECT COUNT(*) FROM proc_occurrences"), 2);
-            assert_eq!(scalar(&db, "SELECT COUNT(*) FROM cleric_heal_calls"), 2);
-            // Explicit group rebuild must clear the current generation, not
-            // the unrelated old path, and not clear an alias twice.
-            db.execute("INSERT INTO app_settings(key,value) VALUES('logs_directory',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[dir.path().display().to_string()]).unwrap();
-            db.execute("DELETE FROM experience_gain_group_members", [])
-                .unwrap();
-            super::rebuild_experience_history(&database, |_| {}).unwrap();
-            assert_eq!(
-                scalar(&db, "SELECT COUNT(*) FROM experience_gain_events"),
-                2
-            );
-            assert_eq!(
-                scalar(&db, "SELECT COUNT(*) FROM experience_gain_group_members"),
-                4
-            );
-            super::scan_history_directory(&database, dir.path()).unwrap();
-            assert_eq!(scalar(&db, "SELECT COUNT(*) FROM death_reports"), 2);
-            assert_eq!(scalar(&db, "SELECT SUM(damage) FROM damage_events"), 750);
-            assert_eq!(
-                scalar(
-                    &db,
-                    "SELECT SUM(mismatch_count) FROM log_source_scanner_cursors"
-                ),
-                0
-            );
-            assert_eq!(
-                scalar(
-                    &db,
-                    "SELECT SUM(key_mismatch_count) FROM log_source_event_keys"
-                ),
-                0
-            );
+    for history_first in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let database = open_fixture_database(&dir.path().join("loot.db"), true);
+        let log = dir.path().join("eqlog_Tester_P1999Green.txt");
+        let rotated = dir.path().join("eqlog_Tester_P1999Green.txt.1");
+        let alias = dir.path().join("eqlog_Tester_P1999Green.txt.2");
+        let mut first = fixture(0, 1, true);
+        first.push_str("[Sat Sep  5 10:00:14 2026] You have been slain by a frost giant!\n");
+        let mut second = fixture(1, 1, true);
+        second.push_str("[Sat Sep  5 10:00:34 2026] You have been slain by a frost giant!\n");
+        assert_eq!(first.len(), second.len());
+        fs::write(&log, first.as_bytes()).unwrap();
+        let mut live_tracker = fixture_tracker(dir.path());
+        let mut offsets = HashMap::from([(log.clone(), 0)]);
+        let mut mobs = HashMap::new();
+        let scan_full = || {
+            let mut history_tracker =
+                DotTracker::new(SpellCatalog::open(dir.path().join("spells.db")).unwrap());
+            super::scan_history_file(&database, &log).unwrap();
+            super::scan_experience_backfill_file(&database, &log).unwrap();
+            super::scan_death_report_file(&database, &log).unwrap();
+            super::scan_damage_file_with_dots(&database, &log, &mut history_tracker).unwrap();
+        };
+        if history_first {
+            scan_full();
         }
-    });
+        while offsets[&log] < first.len() as u64 {
+            let before = offsets[&log];
+            process_log_internal(
+                &database,
+                &log,
+                &mut offsets,
+                &mut mobs,
+                Some(&mut live_tracker),
+            )
+            .unwrap();
+            assert!(offsets[&log] > before);
+        }
+        if !history_first {
+            scan_full();
+        }
+        fs::rename(&log, &rotated).unwrap();
+        fs::hard_link(&rotated, &alias).unwrap();
+        fs::write(&log, second.as_bytes()).unwrap();
+        // All physical-path legacy cursors are already at this size.
+        // The directory pass must still find and scan the new generation.
+        super::scan_history_directory(&database, dir.path()).unwrap();
+        let db = database.connect().unwrap();
+        assert_eq!(scalar(&db, "SELECT COUNT(*) FROM log_sources"), 2);
+        assert_eq!(
+            scalar(&db, "SELECT COUNT(*) FROM log_source_scanner_cursors"),
+            8
+        );
+        assert_eq!(
+            scalar(
+                &db,
+                "SELECT MIN(byte_offset) FROM log_source_scanner_cursors"
+            ),
+            second.len() as i64
+        );
+        assert_eq!(scalar(&db, "SELECT COUNT(*) FROM death_reports"), 2);
+        assert_eq!(scalar(&db, "SELECT COUNT(*) FROM activity_loot_history"), 2);
+        assert_eq!(
+            scalar(&db, "SELECT COUNT(*) FROM experience_gain_events"),
+            2
+        );
+        let change = process_log_internal(
+            &database,
+            &log,
+            &mut offsets,
+            &mut mobs,
+            Some(&mut live_tracker),
+        )
+        .unwrap();
+        assert!(change.backlog);
+        while offsets[&log] < second.len() as u64 {
+            let before = offsets[&log];
+            process_log_internal(
+                &database,
+                &log,
+                &mut offsets,
+                &mut mobs,
+                Some(&mut live_tracker),
+            )
+            .unwrap();
+            assert!(offsets[&log] > before);
+        }
+        let rows = db.prepare("SELECT encounter_id,source_file,source_offset,attack_kind,damage,attacker_name,happened_at FROM damage_events ORDER BY id").unwrap().query_map([],|row|Ok((row.get::<_,i64>(0)?,row.get::<_,String>(1)?,row.get::<_,i64>(2)?,row.get::<_,String>(3)?,row.get::<_,i64>(4)?,row.get::<_,String>(5)?,row.get::<_,String>(6)?))).unwrap().collect::<Result<Vec<_>,_>>().unwrap();
+        assert_eq!(
+            scalar(&db, "SELECT SUM(damage) FROM damage_events"),
+            750,
+            "{rows:?}"
+        );
+        let encounters = db.prepare("SELECT id,source_file,mob_name,first_source_offset,last_source_offset,outcome,total_damage FROM damage_encounters ORDER BY id").unwrap().query_map([],|row|Ok((row.get::<_,i64>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,i64>(3)?,row.get::<_,i64>(4)?,row.get::<_,String>(5)?,row.get::<_,i64>(6)?))).unwrap().collect::<Result<Vec<_>,_>>().unwrap();
+        assert_eq!(encounters.len(), 2, "{encounters:?}");
+        assert!(
+            encounters
+                .iter()
+                .all(|entry| entry.5 == "slain" && entry.6 == 375),
+            "{encounters:?}"
+        );
+        assert_eq!(scalar(&db, "SELECT COUNT(*) FROM proc_occurrences"), 2);
+        assert_eq!(scalar(&db, "SELECT COUNT(*) FROM cleric_heal_calls"), 2);
+        // Explicit group rebuild must clear the current generation, not
+        // the unrelated old path, and not clear an alias twice.
+        db.execute("INSERT INTO app_settings(key,value) VALUES('logs_directory',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[dir.path().display().to_string()]).unwrap();
+        db.execute("DELETE FROM experience_gain_group_members", [])
+            .unwrap();
+        super::rebuild_experience_history(&database, |_| {}).unwrap();
+        assert_eq!(
+            scalar(&db, "SELECT COUNT(*) FROM experience_gain_events"),
+            2
+        );
+        assert_eq!(
+            scalar(&db, "SELECT COUNT(*) FROM experience_gain_group_members"),
+            4
+        );
+        super::scan_history_directory(&database, dir.path()).unwrap();
+        assert_eq!(scalar(&db, "SELECT COUNT(*) FROM death_reports"), 2);
+        assert_eq!(scalar(&db, "SELECT SUM(damage) FROM damage_events"), 750);
+        assert_eq!(
+            scalar(
+                &db,
+                "SELECT SUM(mismatch_count) FROM log_source_scanner_cursors"
+            ),
+            0
+        );
+        assert_eq!(
+            scalar(
+                &db,
+                "SELECT SUM(key_mismatch_count) FROM log_source_event_keys"
+            ),
+            0
+        );
+    }
 }
 
 #[test]
 fn canonical_damage_scanner_resumes_persisted_attribution_after_restart() {
-    crate::application::log_source_identity::with_generation_writer_for_test(|| {
-        let dir = tempfile::tempdir().unwrap();
-        let database = Database::open(dir.path().join("loot.db")).unwrap();
-        database.migrate().unwrap();
-        let log = dir.path().join("eqlog_Tester_P1999Green.txt");
-        let content = fixture(0, 1, true);
-        let split = content[..content.find("You crush a frost giant for 40").unwrap()]
-            .rfind('\n')
-            .unwrap()
-            + 1;
-        fs::write(&log, &content.as_bytes()[..split]).unwrap();
-        let mut tracker = fixture_tracker(dir.path());
-        super::scan_damage_file_with_dots(&database, &log, &mut tracker).unwrap();
-        let db = database.connect().unwrap();
-        assert_eq!(
-            scalar(&db, "SELECT byte_offset FROM log_source_damage_boundaries"),
-            split as i64
-        );
-        drop(tracker);
-        fs::write(&log, content.as_bytes()).unwrap();
-        let mut tracker =
-            DotTracker::new(SpellCatalog::open(dir.path().join("spells.db")).unwrap());
-        db.execute_batch("CREATE TRIGGER historical_boundary_failure BEFORE UPDATE ON damage_scan_cursors BEGIN SELECT RAISE(ABORT,'fixture failure'); END;").unwrap();
-        assert!(super::scan_damage_file_with_dots(&database, &log, &mut tracker).is_err());
-        assert_eq!(
-            scalar(&db, "SELECT byte_offset FROM log_source_damage_boundaries"),
-            split as i64
-        );
-        db.execute_batch("DROP TRIGGER historical_boundary_failure;")
-            .unwrap();
-        super::scan_damage_file_with_dots(&database, &log, &mut tracker).unwrap();
-        assert_eq!(scalar(&db, "SELECT SUM(damage) FROM damage_events"), 375);
-        assert_eq!(scalar(&db, "SELECT COUNT(*) FROM proc_occurrences"), 1);
-        assert_eq!(
-            scalar(&db, "SELECT byte_offset FROM log_source_damage_boundaries"),
-            content.len() as i64
-        );
-        let query_plan: String=db.query_row("EXPLAIN QUERY PLAN SELECT id,last_source_offset FROM damage_encounters WHERE source_file=?1 AND character_name=?2 COLLATE NOCASE AND mob_name=?3 COLLATE NOCASE AND first_source_offset<=?4 ORDER BY first_source_offset DESC LIMIT 1",rusqlite::params![log.display().to_string(),"Tester","a frost giant",0],|row|row.get(3)).unwrap();
-        assert!(
-            query_plan.contains("idx_damage_encounters_source_target_start"),
-            "{query_plan}"
-        );
-    });
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("loot.db");
+    let database = open_fixture_database(&db_path, true);
+    let log = dir.path().join("eqlog_Tester_P1999Green.txt");
+    let content = fixture(0, 1, true);
+    let split = content[..content.find("You crush a frost giant for 40").unwrap()]
+        .rfind('\n')
+        .unwrap()
+        + 1;
+    fs::write(&log, &content.as_bytes()[..split]).unwrap();
+    let mut tracker = fixture_tracker(dir.path());
+    super::scan_damage_file_with_dots(&database, &log, &mut tracker).unwrap();
+    let db = database.connect().unwrap();
+    assert_eq!(
+        scalar(&db, "SELECT byte_offset FROM log_source_damage_boundaries"),
+        split as i64
+    );
+    drop(tracker);
+    drop(db);
+    drop(database);
+    let database = Database::open(&db_path).unwrap();
+    assert!(crate::application::log_source_identity::generation_writer_enabled(&database));
+    let db = database.connect().unwrap();
+    fs::write(&log, content.as_bytes()).unwrap();
+    let mut tracker = DotTracker::new(SpellCatalog::open(dir.path().join("spells.db")).unwrap());
+    db.execute_batch("CREATE TRIGGER historical_boundary_failure BEFORE UPDATE ON damage_scan_cursors BEGIN SELECT RAISE(ABORT,'fixture failure'); END;").unwrap();
+    assert!(super::scan_damage_file_with_dots(&database, &log, &mut tracker).is_err());
+    assert_eq!(
+        scalar(&db, "SELECT byte_offset FROM log_source_damage_boundaries"),
+        split as i64
+    );
+    db.execute_batch("DROP TRIGGER historical_boundary_failure;")
+        .unwrap();
+    super::scan_damage_file_with_dots(&database, &log, &mut tracker).unwrap();
+    assert_eq!(scalar(&db, "SELECT SUM(damage) FROM damage_events"), 375);
+    assert_eq!(scalar(&db, "SELECT COUNT(*) FROM proc_occurrences"), 1);
+    assert_eq!(
+        scalar(&db, "SELECT byte_offset FROM log_source_damage_boundaries"),
+        content.len() as i64
+    );
+    let query_plan: String=db.query_row("EXPLAIN QUERY PLAN SELECT id,last_source_offset FROM damage_encounters WHERE source_file=?1 AND character_name=?2 COLLATE NOCASE AND mob_name=?3 COLLATE NOCASE AND first_source_offset<=?4 ORDER BY first_source_offset DESC LIMIT 1",rusqlite::params![log.display().to_string(),"Tester","a frost giant",0],|row|row.get(3)).unwrap();
+    assert!(
+        query_plan.contains("idx_damage_encounters_source_target_start"),
+        "{query_plan}"
+    );
 }
 
 #[test]
@@ -1334,20 +1495,17 @@ fn proposed_generation_key_separates_reused_offsets_and_preserved_ranges() {
 #[test]
 #[ignore = "opt-in performance benchmark; disposable database"]
 fn mixed_live_ingestion_baseline() {
-    if std::env::var("ELT_BENCH_GENERATION_WRITER").as_deref() == Ok("1") {
+    let canonical = std::env::var("ELT_BENCH_GENERATION_WRITER").as_deref() == Ok("1");
+    if canonical {
         assert!(
             crate::application::log_source_identity::enabled(),
             "Enable historical shadow checks for this mixed benchmark"
         );
-        crate::application::log_source_identity::with_generation_writer_for_test(
-            run_mixed_live_ingestion_baseline,
-        );
-    } else {
-        run_mixed_live_ingestion_baseline();
     }
+    run_mixed_live_ingestion_baseline(canonical);
 }
 
-fn run_mixed_live_ingestion_baseline() {
+fn run_mixed_live_ingestion_baseline(canonical: bool) {
     // 142,858 rounds are required for the ten-minute 5,000-lines/sec gate.
     // Keep the opt-in fixture bounded even when environment input is invalid.
     let rounds = setting("ELT_BENCH_ROUNDS", 300, 1, 150_000);
@@ -1379,8 +1537,28 @@ fn run_mixed_live_ingestion_baseline() {
     assert!(recognized > lines / 2);
 
     let directory = tempfile::tempdir().unwrap();
-    let database = Database::open(directory.path().join("loot.db")).unwrap();
-    database.migrate().unwrap();
+    let database = open_fixture_database(&directory.path().join("loot.db"), canonical);
+    // Isolate the cost of closing the last SQLite handle between batches
+    // without changing the parser or reusing prepared statements. This is
+    // benchmark-only until the restore/restart lifecycle is coordinated.
+    let keep_connection_open =
+        std::env::var("ELT_BENCH_KEEP_CONNECTION_OPEN").as_deref() == Ok("1");
+    let reuse_writer_connection =
+        std::env::var("ELT_BENCH_REUSE_WRITER_CONNECTION").as_deref() == Ok("1");
+    assert!(
+        !(keep_connection_open && reuse_writer_connection),
+        "choose either idle handle or writer reuse for an isolated comparison"
+    );
+    let _idle_connection = keep_connection_open.then(|| {
+        let connection = database.connect().unwrap();
+        assert_eq!(
+            scalar(&connection, "SELECT 1 FROM schema_migrations LIMIT 1"),
+            1
+        );
+        assert!(connection.is_autocommit());
+        connection
+    });
+    let mut reusable_connection = reuse_writer_connection.then(|| database.connect().unwrap());
     let direct_spell_index =
         std::env::var("ELT_BENCH_DISABLE_METER_SPELL_INDEX").as_deref() != Ok("1");
     if !direct_spell_index {
@@ -1452,20 +1630,9 @@ fn run_mixed_live_ingestion_baseline() {
                 waits
             }));
             let historical = contention.then(|| {
-                let canonical =
-                    crate::application::log_source_identity::generation_writer_enabled();
                 let database = &database;
                 let history_log = &history_log;
-                scope.spawn(move || {
-                    let scan = || super::scan_history_file(database, history_log).unwrap();
-                    if canonical {
-                        crate::application::log_source_identity::with_generation_writer_for_test(
-                            scan,
-                        )
-                    } else {
-                        scan()
-                    }
-                })
+                scope.spawn(move || super::scan_history_file(database, history_log).unwrap())
             });
             let (tx, rx) = mpsc::channel();
             let export_fixture = log_folder.join("Tester-Inventory.txt");
@@ -1537,12 +1704,14 @@ fn run_mixed_live_ingestion_baseline() {
                         .saturating_sub(offsets[&log]),
                 );
                 let processing = Instant::now();
-                let changes = process_log_internal(
+                let changes = super::process_log_internal_session(
                     &database,
                     &log,
                     &mut offsets,
                     &mut last_mob,
                     Some(&mut tracker),
+                    source_shadow,
+                    reusable_connection.as_mut(),
                 )
                 .unwrap();
                 backlog = changes.backlog;
@@ -1598,12 +1767,14 @@ fn run_mixed_live_ingestion_baseline() {
             let available = Instant::now();
             let mut changed = false;
             loop {
-                let changes = process_log_internal(
+                let changes = super::process_log_internal_session(
                     &database,
                     &log,
                     &mut offsets,
                     &mut last_mob,
                     Some(&mut tracker),
+                    source_shadow,
+                    reusable_connection.as_mut(),
                 )
                 .unwrap();
                 changed |= changes.any;
@@ -1635,7 +1806,8 @@ fn run_mixed_live_ingestion_baseline() {
     let timers = scalar(&db, "SELECT COUNT(*) FROM spawn_timer_trigger_history");
     let xp = scalar(&db, "SELECT COUNT(*) FROM experience_gain_events");
     let heals = scalar(&db, "SELECT COUNT(*) FROM cleric_heal_calls");
-    let generation_writer = crate::application::log_source_identity::generation_writer_enabled();
+    let generation_writer =
+        crate::application::log_source_identity::generation_writer_enabled(&database);
     let persisted_offset = if generation_writer {
         assert_eq!(scalar(&db, "SELECT COUNT(*) FROM live_log_cursors"), 0);
         scalar(&db, "SELECT MAX(live_offset) FROM log_sources")
@@ -1751,26 +1923,26 @@ fn run_mixed_live_ingestion_baseline() {
         let rows=statement.query_map([],|row|row.get::<_,String>(3)).unwrap().collect::<Result<Vec<_>,_>>().unwrap();
         (name,rows)
     }).collect::<std::collections::BTreeMap<_,_>>();
-    let shadow_result = json!({"enabled":source_shadow,"generationWriter":crate::application::log_source_identity::generation_writer_enabled(),"generations":shadow_generations,"mismatches":shadow_mismatches,"keyMismatches":key_mismatches,"offset":shadow_offset,"scannerCursors":shadow_scanners,"scannerMismatches":scanner_mismatches,"scannerOffset":scanner_offset});
-    println!(
-        "INGESTION_BENCHMARK_JSON {}",
-        json!({
-            "profile": if cfg!(debug_assertions) {"debug"} else {"release"},
-        "rounds":rounds,"lines":lines,"recognized":recognized,"fileBytes":file_size,"databaseBytes":database_bytes,
-            "sourceShadow":shadow_result,"directSpellIndex":direct_spell_index,
-            "batchRounds":batch_rounds,"offeredLinesPerSecond":offered_rate,"independentProducer":concurrent,
-            "competingWriters":contention,"realNotifications":real_notifications,"exportNotificationSeen":export_notification_seen,"peakObservedBacklogBytes":peak_observed_backlog_bytes,"historicalRecords":historical_records,"interactiveWrites":interactive_waits.len(),"interactiveWriterWaitP95Ms":interactive_p95,"queryPlans":query_plans,
-            "envelopeLinesPerSecond":lines as f64/envelope_seconds,
-            "parserLinesPerSecond":lines as f64/parser_seconds,
-            "serviceLinesPerSecond":lines as f64/service.as_secs_f64(),
-            "wallLinesPerSecond":lines as f64/wall_seconds,
-            "batchAvailableToCommitP95Ms":percentile(95),
-            "batchAvailableToCommitP99Ms":percentile(99),
-            "damage":damage,"outgoingRows":outgoing_rows,"incoming":incoming,"loot":loot,
-            "encounters":encounters,"lootMembershipRows":membership_rows,"procs":proc_count,
-            "dots":dot_count,"timerTriggers":timers,"xp":xp,"healCalls":heals,
-            "committedOffset":persisted_offset,"duplicateDamageOffsets":duplicate_offsets,
-            "metricsBefore":initial_metrics,"metricsAfter":final_metrics
-        })
-    );
+    let shadow_result = json!({"enabled":source_shadow,"generationWriter":crate::application::log_source_identity::generation_writer_enabled(&database),"generations":shadow_generations,"mismatches":shadow_mismatches,"keyMismatches":key_mismatches,"offset":shadow_offset,"scannerCursors":shadow_scanners,"scannerMismatches":scanner_mismatches,"scannerOffset":scanner_offset});
+    let mut result = json!({
+        "profile": if cfg!(debug_assertions) {"debug"} else {"release"},
+    "rounds":rounds,"lines":lines,"recognized":recognized,"fileBytes":file_size,"databaseBytes":database_bytes,
+        "sourceShadow":shadow_result,"directSpellIndex":direct_spell_index,
+        "batchRounds":batch_rounds,"offeredLinesPerSecond":offered_rate,"independentProducer":concurrent,
+        "competingWriters":contention,"realNotifications":real_notifications,"exportNotificationSeen":export_notification_seen,"peakObservedBacklogBytes":peak_observed_backlog_bytes,"historicalRecords":historical_records,"interactiveWrites":interactive_waits.len(),"interactiveWriterWaitP95Ms":interactive_p95,"queryPlans":query_plans,
+        "envelopeLinesPerSecond":lines as f64/envelope_seconds,
+        "parserLinesPerSecond":lines as f64/parser_seconds,
+        "serviceLinesPerSecond":lines as f64/service.as_secs_f64(),
+        "wallLinesPerSecond":lines as f64/wall_seconds,
+        "batchAvailableToCommitP95Ms":percentile(95),
+        "batchAvailableToCommitP99Ms":percentile(99),
+        "damage":damage,"outgoingRows":outgoing_rows,"incoming":incoming,"loot":loot,
+        "encounters":encounters,"lootMembershipRows":membership_rows,"procs":proc_count,
+        "dots":dot_count,"timerTriggers":timers,"xp":xp,"healCalls":heals,
+        "committedOffset":persisted_offset,"duplicateDamageOffsets":duplicate_offsets,
+        "metricsBefore":initial_metrics,"metricsAfter":final_metrics
+    });
+    result["keepConnectionOpen"] = json!(keep_connection_open);
+    result["reuseWriterConnection"] = json!(reuse_writer_connection);
+    println!("INGESTION_BENCHMARK_JSON {result}");
 }

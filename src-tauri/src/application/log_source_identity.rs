@@ -1,5 +1,6 @@
 //! Opt-in generation-aware shadow cursor, independent of legacy event keys.
 //! One indexed lookup and bounded checkpoint per batch, never per log line.
+use crate::infrastructure::database::{Database, LogSourceMode};
 use rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 use std::{
@@ -24,32 +25,11 @@ pub(super) fn enabled() -> bool {
     *ENABLED.get_or_init(|| std::env::var("ELT_LOG_SOURCE_SHADOW").as_deref() == Ok("1"))
 }
 
-// The canonical writer is intentionally restricted to disposable fixtures
-// until every historical consumer and the database cutover gate are ready.
-pub(super) fn generation_writer_enabled() -> bool {
-    #[cfg(test)]
-    {
-        TEST_WRITER.with(std::cell::Cell::get)
-    }
-    #[cfg(not(test))]
-    {
-        false
-    }
-}
-
-#[cfg(test)]
-thread_local! { static TEST_WRITER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
-
-#[cfg(test)]
-pub(super) fn with_generation_writer_for_test<T>(action: impl FnOnce() -> T) -> T {
-    struct Restore(bool);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            TEST_WRITER.with(|cell| cell.set(self.0));
-        }
-    }
-    let _restore = Restore(TEST_WRITER.with(|cell| cell.replace(true)));
-    action()
+// Database::open rejects canonical mode in a production build until all
+// compatibility and performance gates are met. Fixtures select their mode
+// before opening their handle; clones and worker threads inherit it.
+pub(super) fn generation_writer_enabled(database: &Database) -> bool {
+    database.source_mode() == LogSourceMode::Canonical
 }
 
 #[cfg(test)]
@@ -524,6 +504,7 @@ impl ScanObservation {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn observe_scanner_cursor(
     connection: &Connection,
     file: &mut File,
@@ -532,6 +513,7 @@ fn observe_scanner_cursor(
     size: u64,
     scanner: Scanner,
     legacy_offset: u64,
+    generation_writer: bool,
 ) -> Result<ScanObservation, String> {
     let previous = connection
         .query_row(
@@ -553,7 +535,6 @@ fn observe_scanner_cursor(
         start
     };
     let key_agrees = generation.event_key.as_deref() == Some(path);
-    let generation_writer = generation_writer_enabled();
     if !generation_writer && !key_agrees {
         record_key_mismatch(connection, generation.id)?;
     }
@@ -582,6 +563,7 @@ fn observe_scanner_cursor(
     })
 }
 
+#[cfg(test)]
 pub(super) fn observe_scan(
     connection: &Connection,
     file: &mut File,
@@ -590,6 +572,29 @@ pub(super) fn observe_scan(
     size: u64,
     scanner: Scanner,
     legacy_offset: u64,
+) -> Result<ScanObservation, String> {
+    observe_scan_with_mode(
+        connection,
+        file,
+        path,
+        character,
+        size,
+        scanner,
+        legacy_offset,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn observe_scan_with_mode(
+    connection: &Connection,
+    file: &mut File,
+    path: &str,
+    character: &str,
+    size: u64,
+    scanner: Scanner,
+    legacy_offset: u64,
+    generation_writer: bool,
 ) -> Result<ScanObservation, String> {
     let generation = resolve_generation(connection, file, path, character, size)?;
     observe_scanner_cursor(
@@ -600,6 +605,7 @@ pub(super) fn observe_scan(
         size,
         scanner,
         legacy_offset,
+        generation_writer,
     )
 }
 
@@ -610,12 +616,21 @@ pub(super) fn observe_idle_scans(
     character: &str,
     size: u64,
     scanners: &[(Scanner, u64)],
+    generation_writer: bool,
 ) -> Result<Vec<(Scanner, u64)>, String> {
     let generation = resolve_generation(connection, file, path, character, size)?;
     let mut offsets = Vec::with_capacity(scanners.len());
     for (scanner, offset) in scanners {
-        let observation =
-            observe_scanner_cursor(connection, file, &generation, path, size, *scanner, *offset)?;
+        let observation = observe_scanner_cursor(
+            connection,
+            file,
+            &generation,
+            path,
+            size,
+            *scanner,
+            *offset,
+            generation_writer,
+        )?;
         offsets.push((*scanner, observation.offset));
     }
     Ok(offsets)

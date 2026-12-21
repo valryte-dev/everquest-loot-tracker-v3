@@ -1144,7 +1144,7 @@ pub fn rebuild_experience_history(
         inserted,
         done: false,
     });
-    let generation_writer = super::log_source_identity::generation_writer_enabled();
+    let generation_writer = super::log_source_identity::generation_writer_enabled(database);
     let mut rebuilt_sources = HashSet::new();
     for (index, path) in paths.iter().enumerate() {
         let mut source = path.display().to_string();
@@ -1159,7 +1159,7 @@ pub fn rebuild_experience_history(
             if generation_writer {
                 let mut file = File::open(path).map_err(|e| e.to_string())?;
                 let actual_size = file.metadata().map_err(|e| e.to_string())?.len();
-                let observation = super::log_source_identity::observe_scan(
+                let observation = super::log_source_identity::observe_scan_with_mode(
                     &transaction,
                     &mut file,
                     &source,
@@ -1167,6 +1167,7 @@ pub fn rebuild_experience_history(
                     actual_size,
                     super::log_source_identity::Scanner::Experience,
                     0,
+                    generation_writer,
                 )?;
                 source = observation.event_key;
                 skip_alias = !rebuilt_sources.insert(source.clone());
@@ -1357,7 +1358,7 @@ fn scan_history_directory(
     paths.sort();
 
     let connection = database.connect().map_err(|error| error.to_string())?;
-    let generation_writer = super::log_source_identity::generation_writer_enabled();
+    let generation_writer = super::log_source_identity::generation_writer_enabled(database);
     let shadow = super::log_source_identity::enabled() || generation_writer;
     let mut planned = Vec::with_capacity(paths.len());
     for path in paths {
@@ -1423,6 +1424,7 @@ fn scan_history_directory(
                     &character_from_log(&path).unwrap_or_else(|| "Unknown".into()),
                     actual_size,
                     &idle,
+                    generation_writer,
                 )?;
                 transaction.commit().map_err(|e| e.to_string())?;
                 if generation_writer {
@@ -1546,7 +1548,9 @@ fn drain_history_batches(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn begin_scan_shadow(
+    database: &Database,
     connection: &rusqlite::Connection,
     file: &mut File,
     source: &str,
@@ -1555,22 +1559,30 @@ fn begin_scan_shadow(
     offset: u64,
     scanner: super::log_source_identity::Scanner,
 ) -> Result<Option<super::log_source_identity::ScanObservation>, String> {
-    let generation_writer = super::log_source_identity::generation_writer_enabled();
+    let generation_writer = super::log_source_identity::generation_writer_enabled(database);
     if !super::log_source_identity::enabled() && !generation_writer {
         return Ok(None);
     }
-    let observation = super::log_source_identity::observe_scan(
-        connection, file, source, character, size, scanner, offset,
+    let observation = super::log_source_identity::observe_scan_with_mode(
+        connection,
+        file,
+        source,
+        character,
+        size,
+        scanner,
+        offset,
+        generation_writer,
     )?;
     Ok((generation_writer || observation.agrees(offset)).then_some(observation))
 }
 
 fn scan_identity(
+    database: &Database,
     source: &mut String,
     offset: &mut u64,
     observation: Option<&super::log_source_identity::ScanObservation>,
 ) -> bool {
-    if !super::log_source_identity::generation_writer_enabled() {
+    if !super::log_source_identity::generation_writer_enabled(database) {
         return false;
     }
     if let Some(observation) = observation {
@@ -1615,7 +1627,7 @@ fn scan_history_batch(database: &Database, path: &Path, end: u64) -> Result<(usi
     let end = end.min(size);
     if line_offset >= end
         && !super::log_source_identity::enabled()
-        && !super::log_source_identity::generation_writer_enabled()
+        && !super::log_source_identity::generation_writer_enabled(database)
     {
         return Ok((0, false));
     }
@@ -1623,6 +1635,7 @@ fn scan_history_batch(database: &Database, path: &Path, end: u64) -> Result<(usi
         .transaction()
         .map_err(|error| error.to_string())?;
     let mut shadow = begin_scan_shadow(
+        database,
         &transaction,
         &mut file,
         &source,
@@ -1631,7 +1644,7 @@ fn scan_history_batch(database: &Database, path: &Path, end: u64) -> Result<(usi
         line_offset,
         super::log_source_identity::Scanner::History,
     )?;
-    scan_identity(&mut source, &mut line_offset, shadow.as_ref());
+    scan_identity(database, &mut source, &mut line_offset, shadow.as_ref());
     if line_offset >= end {
         transaction.commit().map_err(|e| e.to_string())?;
         return Ok((0, false));
@@ -1741,7 +1754,7 @@ fn scan_experience_backfill_batch(
     let end = end.min(size);
     if line_offset >= end
         && !super::log_source_identity::enabled()
-        && !super::log_source_identity::generation_writer_enabled()
+        && !super::log_source_identity::generation_writer_enabled(database)
     {
         return Ok((0, false));
     }
@@ -1749,6 +1762,7 @@ fn scan_experience_backfill_batch(
         .transaction()
         .map_err(|error| error.to_string())?;
     let mut shadow = begin_scan_shadow(
+        database,
         &transaction,
         &mut file,
         &source,
@@ -1757,7 +1771,7 @@ fn scan_experience_backfill_batch(
         line_offset,
         super::log_source_identity::Scanner::Experience,
     )?;
-    scan_identity(&mut source, &mut line_offset, shadow.as_ref());
+    scan_identity(database, &mut source, &mut line_offset, shadow.as_ref());
     if expected_source.is_some_and(|expected| expected != source) {
         return Err("Log generation changed during experience rebuild; retry the rebuild".into());
     }
@@ -1910,7 +1924,7 @@ fn scan_death_report_batch(
     let end = end.min(size);
     if line_offset >= end
         && !super::log_source_identity::enabled()
-        && !super::log_source_identity::generation_writer_enabled()
+        && !super::log_source_identity::generation_writer_enabled(database)
     {
         return Ok((0, false));
     }
@@ -1918,6 +1932,7 @@ fn scan_death_report_batch(
         .transaction()
         .map_err(|error| error.to_string())?;
     let mut shadow = begin_scan_shadow(
+        database,
         &transaction,
         &mut file,
         &source,
@@ -1926,7 +1941,7 @@ fn scan_death_report_batch(
         line_offset,
         super::log_source_identity::Scanner::Deaths,
     )?;
-    if scan_identity(&mut source, &mut line_offset, shadow.as_ref()) {
+    if scan_identity(database, &mut source, &mut line_offset, shadow.as_ref()) {
         // Context is valid only at the canonical generation's committed offset.
         let raw_context = transaction.query_row(
             "SELECT context_json FROM death_report_scan_cursors WHERE source_file=? AND byte_offset=?",
@@ -2091,7 +2106,7 @@ fn scan_damage_batch(
     let end = end.min(size);
     if line_offset >= end
         && !super::log_source_identity::enabled()
-        && !super::log_source_identity::generation_writer_enabled()
+        && !super::log_source_identity::generation_writer_enabled(database)
     {
         return Ok((0, false));
     }
@@ -2099,6 +2114,7 @@ fn scan_damage_batch(
         .transaction()
         .map_err(|error| error.to_string())?;
     let mut shadow = begin_scan_shadow(
+        database,
         &transaction,
         &mut file,
         &source,
@@ -2107,12 +2123,12 @@ fn scan_damage_batch(
         line_offset,
         super::log_source_identity::Scanner::Damage,
     )?;
-    scan_identity(&mut source, &mut line_offset, shadow.as_ref());
+    scan_identity(database, &mut source, &mut line_offset, shadow.as_ref());
     if line_offset >= end {
         transaction.commit().map_err(|e| e.to_string())?;
         return Ok((0, false));
     }
-    if super::log_source_identity::generation_writer_enabled() {
+    if super::log_source_identity::generation_writer_enabled(database) {
         if let (Some(observation), Some(tracker)) = (&shadow, dot_tracker.as_deref_mut()) {
             let state =
                 super::log_source_identity::load_damage_boundary(&transaction, observation)?;
@@ -2345,7 +2361,7 @@ fn scan_damage_batch(
         }
     }
 
-    if super::log_source_identity::generation_writer_enabled() {
+    if super::log_source_identity::generation_writer_enabled(database) {
         if let (Some(observation), Some(tracker)) = (&shadow, dot_tracker) {
             let state = tracker.save_shadow_boundary(observation.id, line_offset)?;
             super::log_source_identity::save_damage_boundary(
@@ -3405,8 +3421,23 @@ fn process_log_internal_mode(
     path: &Path,
     offsets: &mut HashMap<PathBuf, u64>,
     last_mob: &mut HashMap<PathBuf, String>,
+    dot_tracker: Option<&mut DotTracker>,
+    shadow: bool,
+) -> Result<LiveChangeSet, String> {
+    process_log_internal_session(database, path, offsets, last_mob, dot_tracker, shadow, None)
+}
+
+// The long-lived connection remains a disposable benchmark experiment until
+// database restore and watcher restart coordinate every open writer handle.
+// The installed watcher continues to pass None and open bounded connections.
+fn process_log_internal_session(
+    database: &Database,
+    path: &Path,
+    offsets: &mut HashMap<PathBuf, u64>,
+    last_mob: &mut HashMap<PathBuf, String>,
     mut dot_tracker: Option<&mut DotTracker>,
     shadow: bool,
+    reusable_connection: Option<&mut rusqlite::Connection>,
 ) -> Result<LiveChangeSet, String> {
     let offset_before = offsets.get(path).copied();
     let mob_before = last_mob.get(path).cloned();
@@ -3418,6 +3449,7 @@ fn process_log_internal_mode(
         last_mob,
         dot_tracker.as_deref_mut(),
         shadow,
+        reusable_connection,
     );
     if result.is_err() {
         match offset_before {
@@ -3450,9 +3482,10 @@ fn process_log_batch(
     last_mob: &mut HashMap<PathBuf, String>,
     mut dot_tracker: Option<&mut DotTracker>,
     shadow: bool,
+    reusable_connection: Option<&mut rusqlite::Connection>,
 ) -> Result<LiveChangeSet, String> {
     let batch_started = Instant::now();
-    let generation_writer = super::log_source_identity::generation_writer_enabled();
+    let generation_writer = super::log_source_identity::generation_writer_enabled(database);
     let shadow = shadow || generation_writer;
     let mut file = File::open(path).map_err(|error| error.to_string())?;
     let size = file.metadata().map_err(|error| error.to_string())?.len();
@@ -3544,9 +3577,19 @@ fn process_log_batch(
     let hold_started = metrics.as_ref().map(|_| Instant::now());
     if let (Some(batch), Some(start)) = (metrics.as_mut(), wait_started) {
         batch.writer_wait = start.elapsed();
-        batch.connections += 1;
+        batch.connections += u64::from(reusable_connection.is_none());
     }
-    let mut connection = database.connect().map_err(|error| error.to_string())?;
+    let mut fresh_connection;
+    let connection = if let Some(connection) = reusable_connection {
+        connection
+    } else {
+        fresh_connection = database.connect().map_err(|error| error.to_string())?;
+        &mut fresh_connection
+    };
+    let changes_before = metrics
+        .as_ref()
+        .map(|_| connection.total_changes())
+        .unwrap_or(0);
     let transaction_started = metrics.as_ref().map(|_| Instant::now());
     let transaction = connection
         .transaction()
@@ -3769,7 +3812,7 @@ fn process_log_batch(
         batch.transaction = transaction_start.elapsed();
         batch.commit = commit_start.elapsed();
         batch.writer_hold = hold_start.elapsed();
-        batch.row_changes = connection.total_changes();
+        batch.row_changes = connection.total_changes().saturating_sub(changes_before);
         batch.committed(line_offset);
     }
     let elapsed = batch_started.elapsed();
@@ -3802,7 +3845,7 @@ fn observe_idle_shadow(
         &character_from_log(path).unwrap_or_else(|| "Unknown".into()),
         size,
         legacy_offset,
-        super::log_source_identity::generation_writer_enabled(),
+        super::log_source_identity::generation_writer_enabled(database),
     )?;
     transaction.commit().map_err(|e| e.to_string())?;
     Ok(observation.offset)
@@ -3815,20 +3858,21 @@ fn offset_in_ranges(ranges: &[(i64, i64)], offset: i64) -> bool {
         .is_some_and(|(first, last)| *first <= offset && offset <= *last)
 }
 
+const SUPPRESSED_COMBAT_RANGES_SQL: &str =
+    "SELECT first_source_offset,last_source_offset FROM purged_damage_encounter_ranges
+             WHERE source_file=? AND last_source_offset>=?
+             UNION ALL
+             SELECT first_source_offset,last_source_offset FROM damage_encounters
+             WHERE source_file=? AND is_protected=1 AND last_source_offset>=?
+             ORDER BY first_source_offset";
+
 fn load_suppressed_combat_ranges(
     connection: &rusqlite::Connection,
     source_file: &str,
     from_offset: i64,
 ) -> Result<Vec<(i64, i64)>, String> {
     let mut statement = connection
-        .prepare(
-            "SELECT first_source_offset,last_source_offset FROM purged_damage_encounter_ranges
-             WHERE source_file=? AND last_source_offset>=?
-             UNION ALL
-             SELECT first_source_offset,last_source_offset FROM damage_encounters
-             WHERE source_file=? AND is_protected=1 AND last_source_offset>=?
-             ORDER BY first_source_offset",
-        )
+        .prepare(SUPPRESSED_COMBAT_RANGES_SQL)
         .map_err(|error| error.to_string())?;
     let ranges = statement
         .query_map(
@@ -3880,7 +3924,7 @@ fn initial_live_offset(database: &Database, path: &Path, size: u64) -> Result<u6
             .unwrap_or(size),
     };
 
-    if super::log_source_identity::generation_writer_enabled() {
+    if super::log_source_identity::generation_writer_enabled(database) {
         let mut file = File::open(path).map_err(|e| e.to_string())?;
         let actual_size = file.metadata().map_err(|e| e.to_string())?.len();
         let transaction = connection.transaction().map_err(|e| e.to_string())?;

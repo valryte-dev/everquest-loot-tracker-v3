@@ -3,7 +3,7 @@ use encoding_rs::WINDOWS_1252;
 use reqwest::blocking::Client;
 use rusqlite::{
     backup::{Backup, StepResult},
-    params, Connection, OptionalExtension,
+    params, Connection, OpenFlags, OptionalExtension,
 };
 use semver::Version;
 use serde_json::{json, Value};
@@ -22,7 +22,7 @@ use tauri::Emitter;
 use tiny_http::{Header, Method, Response, Server};
 
 use super::{data, model_pack, spawn_timers};
-use crate::infrastructure::database::Database;
+use crate::infrastructure::database::{Database, LogSourceMode};
 
 const LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/valryte-dev/everquest-loot-tracker-v3/releases/latest";
@@ -571,11 +571,23 @@ pub fn restore(database: &Database, backup_path: &str) -> Result<Value, String> 
         return Err("The selected backup file does not exist".into());
     }
     let target_path = database_path(database)?;
-    if backup_path == target_path {
+    if fs::canonicalize(&backup_path).map_err(err)?
+        == fs::canonicalize(&target_path).map_err(err)?
+    {
         return Err("Choose a backup file, not the active database".into());
     }
 
-    let backup_source = Connection::open(&backup_path).map_err(sql)?;
+    let backup_source =
+        Connection::open_with_flags(&backup_path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(sql)?;
+    let backup_mode =
+        Database::read_source_mode(&backup_source).map_err(|error| error.to_string())?;
+    if backup_mode != database.source_mode() || backup_mode == LogSourceMode::Canonical {
+        // Open handles and in-memory cursors belong to the current database.
+        // Do not replace them with a different identity model or roll back a
+        // canonical generation while its writer is running. A coordinated
+        // offline restore/restart is a separate cutover gate.
+        return Err("This backup requires an offline log-source-compatible restore. The active database was not changed.".into());
+    }
     validate_database(&backup_source)?;
 
     let recovery_path = target_path.with_file_name(format!(
@@ -1005,6 +1017,52 @@ mod tests {
             )
             .unwrap();
         assert_eq!(restored, "before");
+    }
+
+    #[test]
+    fn online_restore_refuses_a_canonical_backup_before_modifying_the_active_database() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::open(directory.path().join("loot.db")).unwrap();
+        database.migrate().unwrap();
+        database
+            .connect()
+            .unwrap()
+            .execute(
+                "INSERT INTO app_settings(key,value) VALUES('backup_test','current')",
+                [],
+            )
+            .unwrap();
+        let source_path = directory.path().join("canonical-copy.db");
+        let source = Database::open(&source_path).unwrap();
+        source.migrate().unwrap();
+        source
+            .connect()
+            .unwrap()
+            .execute(
+                "UPDATE log_source_identity_mode SET mode='canonical' WHERE singleton=1",
+                [],
+            )
+            .unwrap();
+        drop(source);
+        let error = restore(&database, source_path.to_str().unwrap()).unwrap_err();
+        assert!(error.contains("offline log-source-compatible restore"));
+        let unchanged: String = database
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT value FROM app_settings WHERE key='backup_test'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(unchanged, "current");
+        assert!(!std::fs::read_dir(directory.path())
+            .unwrap()
+            .flatten()
+            .any(|entry| entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("loot-tracker-pre-restore-")));
     }
 
     #[test]
