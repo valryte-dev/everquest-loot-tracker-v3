@@ -1,3 +1,4 @@
+use super::chart_read_priority::{ChartPriorityStats, ChartReadLease, ChartReadPriority};
 use rusqlite::{Connection, OpenFlags};
 use std::{
     path::{Path, PathBuf},
@@ -131,7 +132,10 @@ pub(crate) enum LogSourceMode {
 pub struct Database {
     path: PathBuf,
     writer_gate: Arc<Mutex<()>>,
+    chart_priority: Arc<ChartReadPriority>,
     source_mode: LogSourceMode,
+    // Keep the process lock alive as long as any runtime worker owns a handle.
+    _instance_lock: Option<Arc<std::fs::File>>,
 }
 
 impl Database {
@@ -151,8 +155,15 @@ impl Database {
         Ok(Self {
             path,
             writer_gate: Arc::new(Mutex::new(())),
+            chart_priority: Arc::new(ChartReadPriority::default()),
             source_mode,
+            _instance_lock: None,
         })
+    }
+
+    pub(crate) fn with_instance_lock(mut self, lock: std::fs::File) -> Self {
+        self._instance_lock = Some(Arc::new(lock));
+        self
     }
 
     pub(crate) fn read_source_mode(
@@ -210,6 +221,26 @@ impl Database {
         self.writer_gate
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn begin_chart_read(&self) -> Option<ChartReadLease<'_>> {
+        self.chart_priority.begin()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn chart_read_active(&self) -> bool {
+        self.chart_priority.active()
+    }
+    pub(crate) fn chart_demand_recent(&self) -> bool {
+        self.chart_priority.demand_recent()
+    }
+
+    pub(crate) fn yield_to_chart_reads(&self, caught_up: bool) {
+        self.chart_priority.yield_writer(caught_up);
+    }
+
+    pub(crate) fn chart_priority_stats(&self) -> ChartPriorityStats {
+        self.chart_priority.stats()
     }
 
     pub fn try_writer_guard(&self) -> Option<MutexGuard<'_, ()>> {

@@ -926,6 +926,14 @@ pub fn global_combat_snapshot_mode(
     database: &Database,
     full_combat: bool,
 ) -> Result<Value, String> {
+    // Full fight surfaces include the primary DPS/total-damage bars; grant
+    // them the same priority as the focused graphs. The compact workspace
+    // strip is not a reason to slow the ingestion writer.
+    let _chart_read = if full_combat {
+        database.begin_chart_read()
+    } else {
+        None
+    };
     let mut database_connection = database.connect().map_err(|error| error.to_string())?;
     // The bars, active spell totals and short-window DPS must describe one
     // committed combat snapshot even when the watcher commits between queries.

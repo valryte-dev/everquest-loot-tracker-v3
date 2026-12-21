@@ -3,6 +3,7 @@ export interface DiagnosticsReport { generatedAt:string; compactText:string; ful
 export interface IngestionDiagnosticsSnapshot {
  enabled:boolean; committedBatches:number; failedBatches:number; completeLines:number; lastBatchLines:number;
  writerWaitP95UpperMs:number|null; transactionP95UpperMs:number|null; maxWriterHoldMs:number;
+ chartReadPriority:boolean; chartWriterYields:number; chartWriterYieldMs:number; chartBacklogPreemptions:number;
  serviceLinesPerSecond:number; recentLinesPerSecond:number; recentRates:number[]; lastCommitAgeSeconds:number|null;
  notifications:number; coalescedNotifications:number; activeLog:string|null; committedOffset:number|null;
  fileSize:number|null; backlogBytes:number|null; databaseBytes:number; walBytes:number;

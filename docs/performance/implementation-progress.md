@@ -12,10 +12,10 @@ Rollback: `pre-high-throughput-ingestion-2026-12-20` / `52d9ae6`. The checkpoint
 | 6 — transaction safety | Live offset, last-mob and attribution checkpoint/restore implemented; idle tick flush transactional; cursor, first event, mid-batch and commit failure injection pass, as does the historical overlap oracle. Restart attribution, disk/busy and generation recovery remain open. |
 | 4 — watcher | Independent pending log/export work, monotonic reconciliation, retry deadlines, and bounded wake coalescing implemented; group switch corrected. Real OS notification smoke with a full queue and export notification passed. Rotation/generation recovery remains open. |
 | 3 / 7 — bounded processing | Live cap of 128 KiB / 500 lines / 75 ms target, immediate backlog drainage and partial-record handling; historical caps of 256 KiB / 1,000 lines / 75 ms target, writer released and yielded between chunks. Mixed-writer smoke and ten-minute rate/latency targets passed after migrations 59–60; one 411 ms writer-hold outlier remains. |
-| 5 / 8 — DB and parser | Cached prepared statements for repeated combat lookups/inserts/updates; reuse one parsed envelope in ordinary and spell parsing. Runtime services use the same Database handle and acquire the writer gate around persistence only. Migrations 59–60 remove measured DoT proc and target-closure scans. Connection lifetime and remaining hot paths depend on further profiling. |
+| 5 / 8 — DB and parser | Cached prepared statements for repeated combat lookups/inserts/updates; reuse one parsed envelope in ordinary and spell parsing. Runtime services use the same Database handle and acquire the writer gate around persistence only. Migrations 59–60 remove measured DoT proc and target-closure scans. Offline restore now gates a reusable live writer session; opt-out retains fresh connections. |
 | 10 — rendering | Live meter uses scoped per-second buckets for six chart fighters and explicit direct-spell totals for all fighters, retaining full detail on demand. Single-flight trailing refresh, bounded activity map and sliding rolling charts. Pending actual WebView CPU and UI-latency comparison. |
 | 12 — diagnostics UI | Session-local System page telemetry controls, rate/latency history, actual file backlog bytes, database/WAL size and Discord summary. Backlog age, incoming rate distinct from committed rate, parser CPU and precise loss accounting remain unavailable. |
-| 9 / 11 / 13 | [Source generation design](source-identity-design.md) identifies a legacy uniqueness / rollback compatibility gate. Unified coordinator remains deferred until identity/parity work proves a need. Longer stress/endurance and release delivery pending. |
+| 9 / 11 / 13 | [Source generation design](source-identity-design.md) identifies a legacy uniqueness / rollback compatibility gate. Unified coordinator and offline restore implemented; single-parse advancement remains opt-in pending full replay parity. Large-history raid and mixed fixtures pass. Canonical activation, endurance, real UI telemetry and release delivery remain gated. |
 
 ## Acceptance policy
 
@@ -369,3 +369,93 @@ The idle-handle experiment isolates a large last-handle close cost. Reuse furthe
 The guarded endurance option was smoke-tested on the temporary volume with 2,100 offered lines, 100,000 historical messages and exact mixed oracles. The disk check permitted the unique disposable path at approximately 45.25 GB free, as expected for the small test; the full 86.4-million-line test estimates 63.48 GB free including reserve and is deliberately not launched on C:. This smoke run is a storage/lifecycle check, not a duration acceptance test. The user-selected storage/time and restore behavior decisions are the next required inputs, in addition to the visible raid telemetry from the local build.
 
 Final standalone Windows build passed at 20:26:52 Mountain time (32,057,856 bytes), with the already-verified 305 Rust and 232 frontend tests, strict Clippy, formatting and production TypeScript. Artifact: `target-background-xp-context/release/everquest-loot-tracker.exe`. Schema 67, production legacy writer, new range indexes, compact shell projection and diagnostic coverage audit; canonical mode and persistent/idle writer experiments remain disabled in production. The 24-hour endurance run has not been started. The build was not launched against the user's database, pushed or publicly released. This is a verified local checkpoint, not completion of every production activation gate.
+
+### December 21 — offline restore and ingestion coordinator
+
+Rollback checkpoint: `pre-safe-restore-coordinator-2026-12-21` (schema 67). No schema changes or primary database changes are required.
+
+- Restore from System → Database safety now validates and copies the selected backup on a background worker with page-count progress. It migrates the private copy, publishes a durable pending request, and requests an application restart. Startup obtains an instance lock retained by all database clones, before opening runtime connections. The restore takes an exclusive SQLite lock, creates and validates a recovery snapshot of the latest active database, then applies and validates the staged copy. Interrupted application rolls back from the saved recovery on the next launch. Both the recovery and selected snapshots are retained in an archive separate from ordinary rolling backups.
+- The live watcher owns a reusable SQLite connection through the ingestion coordinator, releasing it after a failed batch; the existing per-batch rollback checkpoints and writer gate remain unchanged. Set `ELT_FRESH_WRITER_CONNECTION=1` for the previous connection lifecycle without rolling back the binary.
+- The coordinator implements one parse for aligned history, XP, death context and historical combat projections, committing all four cursors atomically. It can also advance those historical cursors from the live parser, including death report context, when they exactly match the live frontier. Divergent cursors, truncation, explicit group-context XP rebuilds, historical DoT replay and shadow/canonical identity reconciliation retain their independent paths.
+- Shared historical ingestion is opt-in via `ELT_UNIFIED_HISTORY=1` pending full replay parity and performance validation. In particular, interleaving combat pet evidence with historical XP attribution can differ from the former history-first pass; do not activate it silently for existing databases. Persistent canonical mode remains fixture-only.
+- Startup recovery and aligned scanner parity, partial-tail, divergent-frontier and injected transaction-failure tests use disposable databases. Nothing is restored or purged from the user's active database.
+
+**Raid stress gate (reused writer and unified-history opt-in):** 200 fighters, 100,000 previously closed encounters, 600,000 historical damage events, and a 100,000-hit burst offered at 20,000/sec. Every run preserved exact 6,800,000 total active-fight damage, all 200 participants, exact cumulative chart totals, all four historical cursor offsets, and zero final backlog.
+
+| Concurrent reader | Drain time | Meter / momentum / global p95 |
+|---|---:|---:|
+| None | 5.00 s | — |
+| Full charts and global | 4.98 s | 26.3 / 39.7 / 167.5 ms |
+| Compact shell only | 5.00 s | — / — / 86.8 ms |
+
+This materially improves the prior fresh-connection large-history runs (12.22–12.74 s drain); it does not establish sustained 20,000/sec under every real-world workload.
+
+**Mixed gate (reused writer, opt-in coordinated history, filesystem notifications and concurrent history/interactive writes):** 210,000 lines offered at 5,000/sec, 4,998.5 lines/sec wall rate, 15,000.9 lines/sec measured transaction service rate, 195.7 / 206.3 ms append p95/p99. Exact counts: 10,000 each for fights, loot records, procs, DoTs, timer triggers, XP and CH calls; 60,000 outgoing events totaling 3,750,000 damage, 170,000 incoming damage, 100,000 concurrent history records, zero duplicate damage offsets and all cursors current. Real notification coalescing and competing writer scheduling differ from the earlier short connection experiment, so latency is not directly comparable to that experiment. The 24-hour endurance and full historical identity/attribution cutover remain separate gates.
+
+Final local validation completed December 21 at 05:58:54 Mountain time: 311 Rust tests passed (eight opt-in ignored), 232 frontend tests passed, formatting, strict Clippy, production TypeScript and standalone Windows build passed. The instance-lock lifetime, active/duplicate restore rejection, interrupted recovery and transactional history failure tests passed. Artifact: `target-background-xp-context/release/everquest-loot-tracker.exe` (32,197,120 bytes). No primary database operation, app launch, public release or push was performed.
+
+### December 21 — coordinator parity and default-writer confirmation
+
+- Historical coordination now stops before inserting previously unseen pet evidence, because the legacy history-first XP pass must not see pet rows that would only be created by the subsequent damage pass. The bounded prefix commits once; all independent scanners resume at its exact offset, including the triggering pet line. Already recorded or suppressed pet evidence does not require fallback. This preserves XP mob attribution without loading a file or pet table into memory; pet-rich backlogs may still need the compatibility scans.
+- The disposable comparison exercises both live paths on the same mixed 80-fight split-log fixture, with procs, DoTs, deaths, pet evidence, XP, group changes, loot, timers and CH calls. It compares actual persisted rows and summaries after independent reconciliation, not only counts. Additional historical checks cover the pet-evidence fallback across a transaction boundary, preexisting pet evidence, partial-tail completion and death context. The canonical rotation fixture explicitly requests coordination to confirm that it cannot advance physical historical cursors.
+- The production history gate remains opt-in; the previous attempted default activation was blocked pending broader parity and explicit cutover approval. No identity mode, schema or actual database content was changed.
+
+**Default-path raid confirmation:** With the reusable writer enabled and unified historical processing explicitly disabled, the same 200-fighter / 100,000 historical encounter fixture passed with exact damage and chart totals, zero final backlog and 100,000 offered hits at 20,000/sec.
+
+| Concurrent reader | Drain time | Meter / momentum / global p95 |
+|---|---:|---:|
+| None | 5.00 s | — |
+| Full charts and global | 4.99 s | 7.8 / 37.0 / 164.1 ms |
+| Compact shell only | 5.48 s | — / — / 89.9 ms |
+
+These results isolate the improvement in the default reusable writer; the 5-second burst improvement does not depend on enabling unified history. Individual chart p95 values vary across short samples, and the compact run had a small additional drain interval. No regression in persisted totals was observed.
+
+Verification: 314 Rust tests passed (eight opt-in ignored) with default settings and again with `ELT_UNIFIED_HISTORY=1`; 232 frontend tests, formatting, TypeScript and strict Clippy passed. The standalone rebuild compiled but could not replace the existing executable because Windows returned access denied while that executable was running. The previous 05:58:54 build remains available; the latest changes are not in that running binary. Close it before rerunning the standalone launcher. No running process was stopped.
+
+The next activation decision is whether to enable the legacy-mode coordinator by default after staging a compatibility rollout; this is separate from canonical generation activation. The full 24-hour endurance fixture still requires approximately 63.5 GiB of free space on one volume including the reserve. The available C: and E: volumes had approximately 37 and 46.5 GiB free respectively; no endurance run or user data deletion was initiated.
+
+### December 21 — prioritize live chart freshness during sustained combat
+
+The previous standalone rebuild succeeded at 12:32:43 after the user closed the running application. The new work below requires its own final build.
+
+- Committed watcher notifications now accumulate all affected feature scopes and publish at most every 250 ms during continuous backlog, with an immediate trailing update when it drains. SQLite transaction size, revision advancement and event persistence are unchanged. Folder reconciliation progress still tracks each committed batch but its UI notification is similarly bounded.
+- Visible active-fight chart queries listen directly for committed damage/DoT notifications; they no longer depend exclusively on a slower full-page/global summary refresh. The existing per-encounter single-flight scheduler keeps a trailing update and prevents overlapping requests. Large-fight momentum and meter trend query intervals are 500 and 750 ms, respectively. Historical and collapsed/undocked panels retain their existing behavior. The newest chart sample may extend the visible chart horizon beyond a stale parent summary.
+- Session-local opt-in WebView diagnostics now include chart refresh request-to-next-visible-frame timing in addition to frame gaps and long tasks. It measures frontend scheduling, query and render-ready latency, not log parsing or actual display hardware presentation. The System page's Discord diagnostics summary includes these values for real raid feedback.
+- The raid benchmark now explicitly records each 1,000-line append's availability and verifies that every append reaches the meter cumulative series, rolling momentum and global fight totals. The 30-second variant uses 600,000 hits at 20,000/sec, 200 fighters and 100,000 historical encounters. The first test exposed a fractional-timestamp fixture error (EQ logs have second precision); the corrected test passed all 600 append markers and all existing persisted-result oracles. No production log or database was used.
+
+| 30-second burst, reusable writer, unified history off | Drain time | Append-to-meter / momentum / global p95 |
+|---|---:|---:|
+| No chart reader | 30.01 s | — |
+| Sequential chart and global queries, 500 ms gap | 30.12 s | 1,313 / 1,432 / 1,878 ms |
+| Independent 750 ms meter / 500 ms momentum / 1 s global cadence | 30.43 s | 1,015 / 987 / 2,005 ms |
+
+The sequential reader exposes the exact problem this change targets: global snapshot work delayed the chart requests even while ingestion kept up. The independent-reader fixture passed all 600 append markers for each query, all 200 participants, 31.8 million active-fight damage, 600,000 retained historical events and zero final backlog. Meter and momentum p95 freshness improved by approximately 23% and 31%; measured ingestion wall rate remained 19,717 lines/sec (1.4% additional drain time against the matched no-chart run). The overall global summary remains a slower query (842.5 ms read p95; roughly 2 seconds append-to-snapshot p95), which is deliberately isolated from chart request timing. These are backend snapshot availability measurements using direct fixture polling rather than the live filesystem notification delay or WebView rendering; actual WebView frame timing must still be measured on the user's machine during a raid.
+
+Final validation: 315 Rust tests passed (eight opt-in ignored), 233 frontend tests passed, formatting, strict Clippy, TypeScript and the standalone Windows build succeeded at 12:48:07 Mountain time. Artifact: `target-background-xp-context/release/everquest-loot-tracker.exe` (32,206,336 bytes). The user's database was not modified or opened by the validation fixtures; no public release was made.
+
+### December 21 — cooperative chart-first scheduling
+
+User preference: visible damage charts take precedence over SQLite work, without dropping events or sacrificing the durable cursor. Focused meter and momentum queries now acquire a short-lived chart-reader lease on the shared database handle. Background reconciliation and summary maintenance recognize that demand and defer their work; live ingestion can hand off to an existing chart reader before acquiring the writer gate. Read transactions never hold the writer gate. The lease is released on success or failure.
+
+**Rejected initial policy:** a 25 ms writer handoff during every eligible burst batch, with a 150 ms cooldown. The 600,000-hit benchmark passed all exact persisted and chart oracles, but added 2.45 seconds of deliberate writer wait and increased append-to-chart p95 to 2.76 / 2.79 seconds, compared with roughly 1.02 / 0.99 seconds in the previous no-yield run. Data remained queued in the log but the chart became less current. Merely suspending commits cannot make a chart based on committed SQLite data fresher.
+
+**Adaptive replacement:** at most 8 ms once per 150 ms, only before a short caught-up batch (32 KiB or less with no known unread remainder). When a large batch or backlog exists, live commits keep advancing while focused chart reads execute against WAL snapshots. Background writers still defer to chart demand. This protects freshness while retaining a meaningful priority handoff in light combat. The System diagnostics show writer yields, total intentional waiting and backlog-priority bypasses. `ELT_CHART_READ_PRIORITY=0` disables the policy on a new process launch; no schema or event format changes are involved.
+
+Adaptive stress rerun: all 600,000 hits, 200 participants, 31.8 million active-fight damage, 600,000 older historical hits and all 600 append markers passed. The burst drained in 30.03 seconds with zero final backlog; append-to-meter / momentum p95 were 787 / 683 ms. During this saturated test the guard bypassed 320 potential priority waits and performed zero deliberate writer waits, as intended. This is not proof that the handoff itself speeds up a saturated parser; it proves that priority does not introduce the earlier artificial backlog.
+
+A same-binary disabled control drained in 30.05 seconds with meter / momentum p95 of 799 / 692 ms. After granting the full combat snapshot (DPS/total-damage bars) a reader lease as well, the adaptive run drained in 30.02 seconds, with 786 / 682 / 1,650 ms p95 for meter, momentum and full fight summary. Again, all damage and chart oracles passed, with zero intentional waiting during saturation. Independent historical scanners and the opt-in coordinator share a longer pause between committed history batches when chart demand is active, retaining forward progress rather than competing continuously for the live writer. Background summaries continue to use the existing deferral mechanism.
+
+The first concurrent-history test (100 ms pause only while a chart read was in flight) completed 100,000 history records in 6.42 seconds alongside the 600,000 combat hits. It preserved all oracles and drained in 30.07 seconds, but chart p95 freshness rose to 1,567 / 1,423 ms. This prompted a stronger background-only policy: 500 ms between bounded history transactions while full chart demand has been observed within 1.25 seconds. Recent demand bridges the intervals between periodic chart queries; the existing shorter pauses resume when it goes quiet.
+
+The final competing-history run passed all chart and persisted-result oracles, including every one of the 100,000 historical records.
+
+| Background policy, same offered raid workload | History completion | Combat drain | Append-to-meter / momentum / global p95 |
+|---|---:|---:|---:|
+| 100 ms while chart read active | 6.42 s | 30.07 s | 1,567 / 1,423 / 2,084 ms |
+| 500 ms while recent chart demand | 33.91 s | 30.08 s | 804 / 696 / 1,707 ms |
+
+This is the accepted priority trade-off: the history job completes more slowly, while the live charts stay at essentially the matched no-history freshness. The parser sustained about 19,947 lines/sec, observed 697 large-batch priority bypasses, and retained exact 31.8 million outgoing damage and 200 fighters with no final backlog. These are disposable backend snapshots and not a guarantee of actual WebView paint latency.
+
+If the desired behavior is to display damage **ahead of SQLite commits**, the next architectural step is a bounded in-memory live encounter read model. It must consume the same attributed combat deltas as the durable writer (including inferred procs/DoTs, target corrections and encounter closure), publish explicitly provisional totals before acknowledgment, and reconcile or rewind on failure without advancing the durable log cursor. This requires a separate dual-run parity gate and a bounded persistence queue; simply rendering raw text or publishing uncommitted SQLite aggregates would not preserve the existing damage semantics. The current priority policy deliberately does not introduce speculative totals.
+
+Final local validation: 318 Rust tests passed (eight ignored), 233 frontend tests passed, formatting, strict Clippy, TypeScript and standalone build passed at 13:11:27 Mountain time. Artifact: `target-background-xp-context/release/everquest-loot-tracker.exe` (32,131,072 bytes). No production database modification, schema migration or public release occurred.

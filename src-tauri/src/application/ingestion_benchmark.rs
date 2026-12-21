@@ -205,6 +205,106 @@ fn fixture_tracker(directory: &std::path::Path) -> DotTracker {
 }
 
 #[test]
+fn coordinated_live_history_matches_independent_reconciliation_across_split_logs() {
+    let directory = tempfile::tempdir().unwrap();
+    let legacy_dir = directory.path().join("legacy");
+    let coordinated_dir = directory.path().join("coordinated");
+    fs::create_dir(&legacy_dir).unwrap();
+    fs::create_dir(&coordinated_dir).unwrap();
+    let legacy = open_fixture_database(&legacy_dir.join("loot.db"), false);
+    let coordinated = open_fixture_database(&coordinated_dir.join("loot.db"), false);
+    let paths = [
+        directory.path().join("eqlog_Tester_P1999Green.txt.1"),
+        directory.path().join("eqlog_Tester_P1999Green.txt"),
+    ];
+    let mut first = fixture(0, 40, true);
+    first.push_str("[Sat Sep  5 11:00:00 2026] You have been slain by a frost giant!\r\n");
+    let mut second = fixture(40, 40, true);
+    second.push_str(
+        "[Sat Sep  5 11:01:00 2026] Treasure Chest tells you, 'Attacking Grink Master.'\r\n",
+    );
+    second.push_str("[Sat Sep  5 11:01:01 2026] You gain experience!!\r\n");
+    second.push_str("[Sat Sep  5 11:01:02 2026] You have been slain by a frost giant!\r\n");
+    fs::write(&paths[0], first).unwrap();
+    fs::write(&paths[1], &second).unwrap();
+    for (database, tracker_dir, coordinate_history) in [
+        (&legacy, &legacy_dir, false),
+        (&coordinated, &coordinated_dir, true),
+    ] {
+        let mut tracker = fixture_tracker(tracker_dir);
+        let mut offsets = HashMap::new();
+        let mut mobs = HashMap::new();
+        let mut writer = database.connect().unwrap();
+        for path in &paths {
+            offsets.insert(path.clone(), 0);
+            let size = fs::metadata(path).unwrap().len();
+            while offsets[path] < size {
+                let before = offsets[path];
+                super::process_log_internal_session_with_history(
+                    database,
+                    path,
+                    &mut offsets,
+                    &mut mobs,
+                    Some(&mut tracker),
+                    false,
+                    Some(&mut writer),
+                    coordinate_history,
+                )
+                .unwrap();
+                assert!(offsets[path] > before);
+            }
+            if coordinate_history {
+                let frontier = super::ingestion_coordinator::HistoryFrontier::aligned(
+                    &writer,
+                    &path.display().to_string(),
+                )
+                .unwrap()
+                .unwrap();
+                assert_eq!(frontier.offset, size);
+                assert_eq!(
+                    super::ingestion_coordinator::scan_aligned(database, path).unwrap(),
+                    (0, true)
+                );
+            } else {
+                super::scan_history_file(database, path).unwrap();
+                super::scan_experience_backfill_file(database, path).unwrap();
+                super::scan_death_report_file(database, path).unwrap();
+                super::scan_damage_file(database, path).unwrap();
+            }
+        }
+    }
+    fn rows(connection: &Connection, sql: &str) -> Vec<Vec<rusqlite::types::Value>> {
+        let mut statement = connection.prepare(sql).unwrap();
+        let columns = statement.column_count();
+        statement
+            .query_map([], |row| (0..columns).map(|index| row.get(index)).collect())
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    }
+    let legacy = legacy.connect().unwrap();
+    let coordinated = coordinated.connect().unwrap();
+    for sql in [
+        "SELECT source_file,first_source_offset,last_source_offset,mob_name,outcome,total_damage,melee_damage,spell_damage,hit_count,max_hit FROM damage_encounters ORDER BY source_file,first_source_offset",
+        "SELECT source_file,source_offset,attacker_name,damage_type,attack_kind,damage,raw_line FROM damage_events ORDER BY source_file,source_offset",
+        "SELECT source_file,source_offset,attacker_name,target_name,damage,raw_line FROM damage_received_events ORDER BY source_file,source_offset",
+        "SELECT * FROM damage_participant_summaries ORDER BY encounter_id,attacker_name",
+        "SELECT * FROM damage_target_summaries ORDER BY encounter_id,target_name",
+        "SELECT source_file,landing_source_offset,attribution_source_offset,spell_name,caster_name,direct_damage FROM proc_occurrences ORDER BY source_file,landing_source_offset",
+        "SELECT source_file,landing_source_offset,spell_name,caster_name,source_kind FROM combat_spell_activity ORDER BY source_file,landing_source_offset",
+        "SELECT source_file,source_offset,mob_name,mob_evidence,zone_name,zone_evidence FROM experience_gain_events JOIN experience_gain_contexts ON experience_gain_event_id=experience_gain_events.id ORDER BY source_file,source_offset",
+        "SELECT source_file,source_offset,member_name FROM experience_gain_events JOIN experience_gain_group_members ON experience_gain_event_id=experience_gain_events.id ORDER BY source_file,source_offset,member_name",
+        "SELECT source_file,source_offset,raw_line FROM activity_loot_history ORDER BY source_file,source_offset",
+        "SELECT source_file,source_offset,raw_line FROM spawn_timer_trigger_history ORDER BY source_file,source_offset",
+        "SELECT source_file,source_offset,raw_line FROM cleric_heal_calls ORDER BY source_file,source_offset",
+        "SELECT source_file,source_offset,sequence_number,death_report_entries.raw_line FROM death_reports JOIN death_report_entries ON death_report_id=death_reports.id ORDER BY source_file,source_offset,sequence_number",
+        "SELECT source_file,byte_offset,context_json FROM death_report_scan_cursors ORDER BY source_file",
+    ] {
+        assert_eq!(rows(&legacy,sql),rows(&coordinated,sql),"{sql}");
+    }
+}
+
+#[test]
 #[ignore = "opt-in suppression range lookup benchmark; disposable database"]
 fn suppression_range_lookup_benchmark() {
     let directory = tempfile::tempdir().unwrap();
@@ -544,12 +644,23 @@ fn run_raid_live_burst(canonical: bool) {
     }
     const FIGHTERS: usize = 200;
     const PREFILL: usize = 180 * FIGHTERS;
-    const BURST: usize = 100_000;
     const RATE: usize = 20_000;
     const APPEND: usize = 1000;
+    // A 30-second sustained option exercises the full rolling graph window
+    // while still keeping every burst hit inside the 35-second momentum read.
+    let burst = setting("ELT_BENCH_RAID_BURST_EVENTS", 100_000, 100_000, 600_000);
+    assert_eq!(burst % APPEND, 0, "raid burst must be whole append batches");
     let weapon_lookup_index = std::env::var("ELT_BENCH_WEAPON_LOOKUP_INDEX").as_deref() == Ok("1");
     let history_rows = setting("ELT_BENCH_RAID_HISTORY_ROWS", 0, 0, 200_000) as i64;
-    let mut read_modes = vec![(false, false), (true, false)];
+    let reuse_writer = std::env::var("ELT_BENCH_REUSE_WRITER_CONNECTION").as_deref() == Ok("1");
+    let independent_charts =
+        std::env::var("ELT_BENCH_RAID_INDEPENDENT_CHARTS").as_deref() == Ok("1");
+    let competing_history = std::env::var("ELT_BENCH_RAID_BACKFILL").as_deref() == Ok("1");
+    let mut read_modes = if std::env::var("ELT_BENCH_RAID_CHART_ONLY").as_deref() == Ok("1") {
+        vec![(true, false)]
+    } else {
+        vec![(false, false), (true, false)]
+    };
     if std::env::var("ELT_BENCH_RAID_SHELL").as_deref() == Ok("1") {
         read_modes.push((false, true));
     }
@@ -583,13 +694,15 @@ fn run_raid_live_burst(canonical: bool) {
         drop(db);
         let log = dir.path().join("eqlog_Tester_P1999Green.txt");
         let mut tracker = fixture_tracker(dir.path());
+        let mut session = super::ingestion_coordinator::LiveSession::for_benchmark(reuse_writer);
         let start = chrono::Local::now().naive_local() - ChronoDuration::seconds(180);
         fs::write(&log, raid_combat_text(start, 0, PREFILL, FIGHTERS)).unwrap();
         let mut offsets = HashMap::from([(log.clone(), 0)]);
         let mut mobs = HashMap::new();
         while offsets[&log] < fs::metadata(&log).unwrap().len() {
             let before = offsets[&log];
-            process_log_internal(&database, &log, &mut offsets, &mut mobs, Some(&mut tracker))
+            session
+                .process(&database, &log, &mut offsets, &mut mobs, &mut tracker)
                 .unwrap();
             assert!(offsets[&log] > before);
         }
@@ -619,61 +732,200 @@ fn run_raid_live_burst(canonical: bool) {
             .collect::<Vec<_>>();
         let mut peak_backlog = 0;
         let mut max_batch_ms = 0_f64;
-        let mut chart_times = Vec::<[f64; 3]>::new();
+        let mut chart_times = [Vec::<f64>::new(), Vec::new(), Vec::new()];
+        let mut chart_freshness = [Vec::<f64>::new(), Vec::new(), Vec::new()];
+        let mut history_records = 0;
+        let mut history_seconds = 0.0;
+        let history_log = dir.path().join("eqlog_HistoryFixture_P1999Green.txt");
+        if competing_history {
+            fs::write(
+                &history_log,
+                "[Sat Sep 05 10:00:00 2026] You have entered Old Sebilis.\n".repeat(100_000),
+            )
+            .unwrap();
+        }
+        let markers = Mutex::new(Vec::<(usize, Instant)>::new());
+        let burst_start = start + ChronoDuration::seconds(180);
+        // EverQuest timestamps have second precision; the fixture's local
+        // clock has a fractional component that the log lines do not retain.
+        let burst_at = burst_start.format("%Y-%m-%d %H:%M:%S").to_string();
         let elapsed = std::thread::scope(|scope| {
             let _consumer_guard = SignalOnDrop(&consumer_done);
             let wall = Instant::now();
-            let chart_worker = (chart_reads || shell_only).then(|| {
+            let history_worker = competing_history.then(|| {
                 scope.spawn(|| {
-                    let mut samples = Vec::new();
-                    while !consumer_done.load(Ordering::Acquire) {
-                        let (meter, momentum) = if chart_reads {
-                            let t = Instant::now();
-                            let _ = crate::application::damage_meter::load(
-                                &database,
-                                id,
-                                names.clone(),
-                            )
-                            .unwrap();
-                            let meter = t.elapsed().as_secs_f64() * 1000.0;
-                            let t = Instant::now();
-                            let _ = crate::application::damage_meter::load_momentum(&database, id)
-                                .unwrap();
-                            (meter, t.elapsed().as_secs_f64() * 1000.0)
-                        } else {
-                            (0.0, 0.0)
-                        };
-                        let t = Instant::now();
-                        let _ = crate::application::data::global_combat_snapshot_mode(
-                            &database,
-                            !shell_only,
-                        )
-                        .unwrap();
-                        let global = t.elapsed().as_secs_f64() * 1000.0;
-                        samples.push([meter, momentum, global]);
-                        std::thread::sleep(Duration::from_millis(500));
-                    }
-                    samples
+                    let started = Instant::now();
+                    let inserted = super::scan_history_file(&database, &history_log).unwrap();
+                    (inserted, started.elapsed().as_secs_f64())
                 })
             });
+            let read_groups: Vec<Vec<usize>> = if chart_reads {
+                if independent_charts {
+                    vec![vec![0], vec![1], vec![2]]
+                } else {
+                    vec![vec![0, 1, 2]]
+                }
+            } else if shell_only {
+                vec![vec![2]]
+            } else {
+                vec![]
+            };
+            let chart_workers = read_groups
+                .into_iter()
+                .map(|kinds| {
+                    let database = &database;
+                    let names = &names;
+                    let burst_at = &burst_at;
+                    let consumer_done = &consumer_done;
+                    let markers = &markers;
+                    scope.spawn(move || {
+                        let mut samples = [Vec::new(), Vec::new(), Vec::new()];
+                        let mut freshness = [Vec::new(), Vec::new(), Vec::new()];
+                        let mut observed = [0usize; 3];
+                        let mut final_sample = false;
+                        let record =
+                            |index: usize,
+                             hits: usize,
+                             at: Instant,
+                             observed: &mut [usize; 3],
+                             freshness: &mut [Vec<f64>; 3]| {
+                                let markers = markers.lock().unwrap();
+                                for (_, available) in markers
+                                    .iter()
+                                    .skip(observed[index])
+                                    .take_while(|(end, _)| *end <= hits)
+                                {
+                                    freshness[index].push(
+                                        at.saturating_duration_since(*available).as_secs_f64()
+                                            * 1000.0,
+                                    );
+                                    observed[index] += 1;
+                                }
+                            };
+                        loop {
+                            if consumer_done.load(Ordering::Acquire) {
+                                final_sample = true;
+                            }
+                            let cycle_started = Instant::now();
+                            for &kind in &kinds {
+                                if kind == 0 {
+                                    let t = Instant::now();
+                                    let meter_snapshot = serde_json::to_value(
+                                        crate::application::damage_meter::load(
+                                            database,
+                                            id,
+                                            names.clone(),
+                                        )
+                                        .unwrap(),
+                                    )
+                                    .unwrap();
+                                    samples[0].push(t.elapsed().as_secs_f64() * 1000.0);
+                                    let hits = meter_snapshot["cumulative"]
+                                        .as_array()
+                                        .unwrap()
+                                        .last()
+                                        .and_then(|point| point["totals"]["Tester"].as_u64())
+                                        .unwrap_or(0)
+                                        as usize
+                                        / 50
+                                        * FIGHTERS;
+                                    record(
+                                        0,
+                                        hits.saturating_sub(PREFILL),
+                                        Instant::now(),
+                                        &mut observed,
+                                        &mut freshness,
+                                    );
+                                } else if kind == 1 {
+                                    let t = Instant::now();
+                                    let momentum_snapshot = serde_json::to_value(
+                                        crate::application::damage_meter::load_momentum(
+                                            database, id,
+                                        )
+                                        .unwrap(),
+                                    )
+                                    .unwrap();
+                                    samples[1].push(t.elapsed().as_secs_f64() * 1000.0);
+                                    let hits = momentum_snapshot
+                                        .as_array()
+                                        .unwrap()
+                                        .iter()
+                                        .filter(|point| {
+                                            point["happenedAt"]
+                                                .as_str()
+                                                .is_some_and(|at| at >= burst_at.as_str())
+                                        })
+                                        .map(|point| point["groupDamage"].as_u64().unwrap_or(0))
+                                        .sum::<u64>()
+                                        as usize
+                                        / 50;
+                                    record(1, hits, Instant::now(), &mut observed, &mut freshness);
+                                } else {
+                                    let t = Instant::now();
+                                    let snapshot =
+                                        crate::application::data::global_combat_snapshot_mode(
+                                            database,
+                                            !shell_only,
+                                        )
+                                        .unwrap();
+                                    samples[2].push(t.elapsed().as_secs_f64() * 1000.0);
+                                    let hits = snapshot["damageEncounters"][0]["totalDamage"]
+                                        .as_u64()
+                                        .unwrap_or(0)
+                                        as usize
+                                        / 50;
+                                    record(
+                                        2,
+                                        hits.saturating_sub(PREFILL),
+                                        Instant::now(),
+                                        &mut observed,
+                                        &mut freshness,
+                                    );
+                                }
+                            }
+                            if final_sample {
+                                break;
+                            }
+                            let wait = if independent_charts {
+                                // Match independent single-flight query start cadence
+                                // in the chart hooks and the global summary poll.
+                                Duration::from_millis(match kinds[0] {
+                                    0 => 750,
+                                    1 => 500,
+                                    _ => 1000,
+                                })
+                                .saturating_sub(cycle_started.elapsed())
+                            } else {
+                                Duration::from_millis(500)
+                            };
+                            std::thread::sleep(wait);
+                        }
+                        (samples, freshness)
+                    })
+                })
+                .collect::<Vec<_>>();
             let producer_log = &log;
             let producer_done = &writer_done;
+            let producer_markers = &markers;
             let producer = scope.spawn(move || {
                 let _producer_guard = SignalOnDrop(producer_done);
                 let mut writer = OpenOptions::new().append(true).open(producer_log).unwrap();
-                let burst_start = start + ChronoDuration::seconds(180);
-                for first in (0..BURST).step_by(APPEND) {
+                for first in (0..burst).step_by(APPEND) {
                     let deadline = Duration::from_secs_f64(first as f64 / RATE as f64);
                     if let Some(wait) = deadline.checked_sub(wall.elapsed()) {
                         std::thread::sleep(wait)
                     }
                     writer
                         .write_all(
-                            raid_combat_text(burst_start, first, APPEND.min(BURST - first), RATE)
+                            raid_combat_text(burst_start, first, APPEND.min(burst - first), RATE)
                                 .as_bytes(),
                         )
                         .unwrap();
                     writer.flush().unwrap();
+                    producer_markers
+                        .lock()
+                        .unwrap()
+                        .push(((first + APPEND).min(burst), Instant::now()));
                 }
                 producer_done.store(true, Ordering::Release);
             });
@@ -687,7 +939,8 @@ fn run_raid_live_burst(canonical: bool) {
                 }
                 peak_backlog = peak_backlog.max(size.saturating_sub(before));
                 let t = Instant::now();
-                process_log_internal(&database, &log, &mut offsets, &mut mobs, Some(&mut tracker))
+                session
+                    .process(&database, &log, &mut offsets, &mut mobs, &mut tracker)
                     .unwrap();
                 max_batch_ms = max_batch_ms.max(t.elapsed().as_secs_f64() * 1000.0);
                 if offsets[&log] == before {
@@ -697,13 +950,23 @@ fn run_raid_live_burst(canonical: bool) {
             let elapsed = wall.elapsed();
             consumer_done.store(true, Ordering::Release);
             producer.join().unwrap();
-            if let Some(worker) = chart_worker {
-                chart_times = worker.join().unwrap()
+            for worker in chart_workers {
+                let (samples, freshness) = worker.join().unwrap();
+                for (index, values) in samples.into_iter().enumerate() {
+                    chart_times[index].extend(values);
+                }
+                for (index, values) in freshness.into_iter().enumerate() {
+                    chart_freshness[index].extend(values);
+                }
+            }
+            if let Some(worker) = history_worker {
+                (history_records, history_seconds) = worker.join().unwrap();
+                assert_eq!(history_records, 100_000);
             }
             elapsed
         });
         let db = database.connect().unwrap();
-        let expected = (PREFILL + BURST) as i64;
+        let expected = (PREFILL + burst) as i64;
         assert_eq!(
             scalar(&db, "SELECT COUNT(*) FROM damage_encounters"),
             1 + history_rows
@@ -732,7 +995,16 @@ fn run_raid_live_burst(canonical: bool) {
         );
         assert_eq!(scalar(&db,"SELECT COALESCE(SUM(damage),0) FROM damage_events WHERE source_file='raid-history-fixture'"),history_rows*300);
         assert_eq!(offsets[&log], fs::metadata(&log).unwrap().len());
-        assert!(!(chart_reads || shell_only) || !chart_times.is_empty());
+        if super::ingestion_coordinator::unified_history_enabled() && !canonical {
+            let frontier = super::ingestion_coordinator::HistoryFrontier::aligned(
+                &db,
+                &log.display().to_string(),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(frontier.offset, offsets[&log]);
+        }
+        assert!(!(chart_reads || shell_only) || !chart_times[2].is_empty());
         let meter = serde_json::to_value(
             crate::application::damage_meter::load(&database, id, names.clone()).unwrap(),
         )
@@ -748,12 +1020,26 @@ fn run_raid_live_burst(canonical: bool) {
             if shell_only && index < 2 {
                 return None;
             }
-            let mut values = chart_times.iter().map(|row| row[index]).collect::<Vec<_>>();
+            let mut values = chart_times[index].clone();
             values.sort_by(f64::total_cmp);
             values
                 .get((values.len() * 95 / 100).min(values.len().saturating_sub(1)))
                 .copied()
         };
+        let freshness_p95 = |index: usize| {
+            let mut values = chart_freshness[index].clone();
+            values.sort_by(f64::total_cmp);
+            values
+                .get((values.len() * 95 / 100).min(values.len().saturating_sub(1)))
+                .copied()
+        };
+        if chart_reads || shell_only {
+            assert_eq!(chart_freshness[2].len(), burst.div_ceil(APPEND));
+            if chart_reads {
+                assert_eq!(chart_freshness[0].len(), burst.div_ceil(APPEND));
+                assert_eq!(chart_freshness[1].len(), burst.div_ceil(APPEND));
+            }
+        }
         let mut shell_read_ms = Vec::new();
         let mut full_read_ms = Vec::new();
         if chart_reads {
@@ -782,7 +1068,15 @@ fn run_raid_live_burst(canonical: bool) {
                 }
             }
         }
-        let run = json!({"chartReads":chart_reads,"shellOnly":shell_only,"weaponLookupIndex":weapon_lookup_index,"generationWriter":crate::application::log_source_identity::generation_writer_enabled(&database),"fighters":FIGHTERS,"historyEncounters":history_rows,"historyDamageEvents":history_rows*6,"databaseBytes":scalar(&db,"PRAGMA page_count")*scalar(&db,"PRAGMA page_size"),"prefillEvents":PREFILL,"burstEvents":BURST,"offeredLinesPerSecond":RATE,"drainSeconds":elapsed.as_secs_f64(),"wallLinesPerSecond":BURST as f64/elapsed.as_secs_f64(),"peakBacklogBytes":peak_backlog,"maxBatchMs":max_batch_ms,"chartSamples":chart_times.len(),"meterP95Ms":p95(0),"momentumP95Ms":p95(1),"globalP95Ms":p95(2),"shellReadMs":shell_read_ms,"fullReadMs":full_read_ms,"finalBacklogBytes":0,"totalDamage":expected*50});
+        let run = json!({"chartReads":chart_reads,"shellOnly":shell_only,"independentCharts":independent_charts,"reuseWriterConnection":reuse_writer,"unifiedHistory":super::ingestion_coordinator::unified_history_enabled(),"weaponLookupIndex":weapon_lookup_index,"generationWriter":crate::application::log_source_identity::generation_writer_enabled(&database),"fighters":FIGHTERS,"historyEncounters":history_rows,"historyDamageEvents":history_rows*6,"databaseBytes":scalar(&db,"PRAGMA page_count")*scalar(&db,"PRAGMA page_size"),"prefillEvents":PREFILL,"burstEvents":burst,"offeredLinesPerSecond":RATE,"drainSeconds":elapsed.as_secs_f64(),"wallLinesPerSecond":burst as f64/elapsed.as_secs_f64(),"peakBacklogBytes":peak_backlog,"maxBatchMs":max_batch_ms,"chartSamples":chart_times.iter().map(Vec::len).collect::<Vec<_>>(),"meterP95Ms":p95(0),"momentumP95Ms":p95(1),"globalP95Ms":p95(2),"appendToMeterP95Ms":freshness_p95(0),"appendToMomentumP95Ms":freshness_p95(1),"appendToGlobalP95Ms":freshness_p95(2),"shellReadMs":shell_read_ms,"fullReadMs":full_read_ms,"finalBacklogBytes":0,"totalDamage":expected*50});
+        let priority = database.chart_priority_stats();
+        let mut run = run;
+        run["chartReadPriority"] = json!(priority.enabled);
+        run["chartWriterYields"] = json!(priority.writer_yields);
+        run["chartWriterYieldMs"] = json!(priority.writer_yield_ms);
+        run["chartBacklogPreemptions"] = json!(priority.backlog_preemptions);
+        run["competingHistoryRecords"] = json!(history_records);
+        run["competingHistorySeconds"] = json!(history_seconds);
         println!("RAID_LIVE_BURST_PROGRESS {run}");
         runs.push(run);
     }
@@ -1386,17 +1680,29 @@ fn canonical_scanners_reconcile_rotated_history_and_rebuild_group_context() {
         }
         while offsets[&log] < first.len() as u64 {
             let before = offsets[&log];
-            process_log_internal(
+            // Even an explicit coordinator opt-in must not write physical
+            // historical frontiers in canonical fixture mode.
+            super::process_log_internal_session_with_history(
                 &database,
                 &log,
                 &mut offsets,
                 &mut mobs,
                 Some(&mut live_tracker),
+                false,
+                None,
+                true,
             )
             .unwrap();
             assert!(offsets[&log] > before);
         }
         if !history_first {
+            assert_eq!(
+                scalar(
+                    &database.connect().unwrap(),
+                    "SELECT COUNT(*) FROM log_history_cursors"
+                ),
+                0
+            );
             scan_full();
         }
         fs::rename(&log, &rotated).unwrap();
@@ -1825,7 +2131,20 @@ fn run_mixed_live_ingestion_baseline(canonical: bool) {
             let historical = contention.then(|| {
                 let database = &database;
                 let history_log = &history_log;
-                scope.spawn(move || super::scan_history_file(database, history_log).unwrap())
+                scope.spawn(move || {
+                    if super::ingestion_coordinator::unified_history_enabled()
+                        && !source_shadow
+                        && !canonical
+                    {
+                        let (inserted, complete) =
+                            super::ingestion_coordinator::scan_aligned(database, history_log)
+                                .unwrap();
+                        assert!(complete);
+                        inserted
+                    } else {
+                        super::scan_history_file(database, history_log).unwrap()
+                    }
+                })
             });
             let (tx, rx) = mpsc::channel();
             let export_fixture = log_folder.join("Tester-Inventory.txt");
@@ -2042,6 +2361,17 @@ fn run_mixed_live_ingestion_baseline(canonical: bool) {
     }
     assert_eq!(persisted_offset as u64, file_size);
     assert_eq!(offsets[&log], file_size);
+    if super::ingestion_coordinator::unified_history_enabled() && !source_shadow && !canonical {
+        let frontier =
+            super::ingestion_coordinator::HistoryFrontier::aligned(&db, &log.display().to_string())
+                .unwrap()
+                .unwrap();
+        assert_eq!(frontier.offset, file_size);
+        assert_eq!(
+            super::ingestion_coordinator::scan_aligned(&database, &log).unwrap(),
+            (0, true)
+        );
+    }
     let rounds = rounds as i64;
     assert_eq!(loot, rounds);
     assert_eq!(membership_rows, 2 * rounds);
@@ -2145,6 +2475,7 @@ fn run_mixed_live_ingestion_baseline(canonical: bool) {
     });
     result["keepConnectionOpen"] = json!(keep_connection_open);
     result["reuseWriterConnection"] = json!(reuse_writer_connection);
+    result["unifiedHistory"] = json!(super::ingestion_coordinator::unified_history_enabled());
     result["endurance"] = json!(endurance);
     println!("INGESTION_BENCHMARK_JSON {result}");
 }

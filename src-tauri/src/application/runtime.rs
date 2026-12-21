@@ -33,6 +33,9 @@ use std::{
 };
 use tauri::Emitter;
 
+#[path = "ingestion_coordinator.rs"]
+mod ingestion_coordinator;
+
 const BACKGROUND_BACKLOG_SCAN_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const DAMAGE_SUMMARY_BACKFILL_BATCH_SIZE: i64 = 25;
 const DAMAGE_SUMMARY_BACKFILL_PAUSE: Duration = Duration::from_millis(100);
@@ -42,6 +45,7 @@ const WATCH_EVENT_QUEUE_CAPACITY: usize = 1;
 const LIVE_BATCH_BYTES: u64 = 128 * 1024;
 const LIVE_BATCH_LINES: u64 = 500;
 const LIVE_BATCH_TIME: Duration = Duration::from_millis(75);
+const LIVE_NOTIFY_INTERVAL: Duration = Duration::from_millis(250);
 
 fn coalescing_watch_channel<T>() -> (mpsc::SyncSender<T>, mpsc::Receiver<T>) {
     mpsc::sync_channel(WATCH_EVENT_QUEUE_CAPACITY)
@@ -103,6 +107,9 @@ fn live_ingestion_is_recent(
 }
 
 fn should_defer_maintenance(database: &Database) -> bool {
+    if database.chart_demand_recent() {
+        return true;
+    }
     database
         .connect()
         .ok()
@@ -110,6 +117,18 @@ fn should_defer_maintenance(database: &Database) -> bool {
             live_ingestion_is_recent(&connection, LIVE_INGESTION_QUIET_SECONDS).ok()
         })
         .unwrap_or(false)
+}
+
+fn history_batch_pause(database: &Database) -> Duration {
+    // Explicit/history catch-up jobs still make bounded progress, but give
+    // visible combat reads a larger gap between their transactions.
+    if database.chart_demand_recent() {
+        Duration::from_millis(500)
+    } else if should_defer_maintenance(database) {
+        Duration::from_millis(25)
+    } else {
+        Duration::from_millis(5)
+    }
 }
 
 pub fn start(
@@ -523,7 +542,10 @@ fn watch(
     let mut retry_at: Option<Instant> = None;
     let mut backlog = false;
     let mut folder_task_active = false;
+    let mut last_folder_progress_emit: Option<Instant> = None;
     let mut dot_tracker = DotTracker::new(spell_catalog);
+    let mut ingestion_session = ingestion_coordinator::LiveSession::default();
+    let mut notifications = CommittedNotifications::default();
     loop {
         // Filesystem notifications can arrive hundreds of times per second during a raid.
         // The configured directory almost never changes, so do not reopen SQLite for every
@@ -638,6 +660,7 @@ fn watch(
         }
         if force_poll {
             folder_task_active = true;
+            last_folder_progress_emit = None;
             tasks.start(
                 "folder-reconcile",
                 "Reconciling configured folders",
@@ -658,6 +681,7 @@ fn watch(
             reconcile || work.exports,
             reconcile,
             &mut dot_tracker,
+            &mut ingestion_session,
         );
         let (poll_changed, live_changes) = match &poll_result {
             Ok(changes) => {
@@ -692,7 +716,12 @@ fn watch(
                     processed,
                     total,
                 );
-                let _ = app_handle.emit("system-task-changed", "folder-reconcile");
+                if last_folder_progress_emit
+                    .is_none_or(|last| last.elapsed() >= LIVE_NOTIFY_INTERVAL)
+                {
+                    last_folder_progress_emit = Some(Instant::now());
+                    let _ = app_handle.emit("system-task-changed", "folder-reconcile");
+                }
             }
         } else if folder_task_active {
             folder_task_active = false;
@@ -716,11 +745,44 @@ fn watch(
         }
         if poll_changed {
             revision.fetch_add(1, Ordering::Relaxed);
+            notifications.record(live_changes);
+        }
+        // Database batches are bounded for writer fairness, not for the UI.
+        // During continuous backlog, group their committed scopes into a
+        // bounded event rate; immediately publish the trailing idle update.
+        if let Some(live_changes) = notifications.take_due(Instant::now(), backlog) {
             let _ = app_handle.emit("data-changed", "watcher");
             if live_changes.any {
                 let _ = app_handle.emit("live-log-changed", live_changes.scopes());
             }
         }
+    }
+}
+
+#[derive(Default)]
+struct CommittedNotifications {
+    pending: Option<LiveChangeSet>,
+    last_sent: Option<Instant>,
+}
+
+impl CommittedNotifications {
+    fn record(&mut self, changes: LiveChangeSet) {
+        self.pending
+            .get_or_insert_with(LiveChangeSet::default)
+            .merge(changes);
+    }
+
+    fn take_due(&mut self, now: Instant, backlog: bool) -> Option<LiveChangeSet> {
+        if backlog
+            && self
+                .last_sent
+                .is_some_and(|last| now.saturating_duration_since(last) < LIVE_NOTIFY_INTERVAL)
+        {
+            return None;
+        }
+        let changes = self.pending.take()?;
+        self.last_sent = Some(now);
+        Some(changes)
     }
 }
 
@@ -869,6 +931,7 @@ fn poll(
         true,
         false,
         None,
+        None,
     )
     .map(|changes| changes.changed)
 }
@@ -886,6 +949,7 @@ fn poll_with_dots(
     scan_exports: bool,
     discover: bool,
     dot_tracker: &mut DotTracker,
+    ingestion_session: &mut ingestion_coordinator::LiveSession,
 ) -> Result<PollChanges, String> {
     poll_internal(
         database,
@@ -899,6 +963,7 @@ fn poll_with_dots(
         scan_exports,
         discover,
         Some(dot_tracker),
+        Some(ingestion_session),
     )
 }
 
@@ -915,6 +980,7 @@ fn poll_internal(
     scan_exports: bool,
     discover: bool,
     mut dot_tracker: Option<&mut DotTracker>,
+    ingestion_session: Option<&mut ingestion_coordinator::LiveSession>,
 ) -> Result<PollChanges, String> {
     let mut changes = PollChanges::default();
     let directory = if let Some(directory) = configured_directory {
@@ -1016,7 +1082,15 @@ fn poll_internal(
             changes.live.any = true;
         }
         let log_changes = if let Some(tracker) = dot_tracker {
-            process_log_with_dots(database, &newest, offsets, last_mob, tracker)?
+            let live = if let Some(session) = ingestion_session {
+                session.process(database, &newest, offsets, last_mob, tracker)?
+            } else {
+                process_log_internal(database, &newest, offsets, last_mob, Some(tracker))?
+            };
+            PollChanges {
+                changed: live.any,
+                live,
+            }
         } else {
             let changed = process_log_internal(database, &newest, offsets, last_mob, None)?;
             PollChanges {
@@ -1443,6 +1517,20 @@ fn scan_history_directory(
         if !needs.any() {
             continue;
         }
+        if !shadow && ingestion_coordinator::unified_history_enabled() {
+            let (inserted, complete) = ingestion_coordinator::scan_aligned(database, &path)?;
+            summary.inserted += inserted;
+            if complete {
+                continue;
+            }
+            // Recheck all independent cursors after partially coordinated work.
+            needs = HistoryScanNeeds {
+                history: true,
+                experience: true,
+                deaths: true,
+                damage: true,
+            };
+        }
         if needs.history {
             summary.inserted += scan_history_file(database, &path)?;
         }
@@ -1538,13 +1626,7 @@ fn drain_history_batches(
         }
         // The batch returned after committing and dropping the writer guard.
         // Yield for live and interactive writes, without starving history forever.
-        thread::sleep(Duration::from_millis(
-            if should_defer_maintenance(database) {
-                25
-            } else {
-                5
-            },
-        ));
+        thread::sleep(history_batch_pause(database));
     }
 }
 
@@ -1977,41 +2059,15 @@ fn scan_death_report_batch(
         } else {
             text.trim_end_matches(['\r', '\n']).to_owned()
         };
-        if let Some(LogEvent::PlayerDeath {
-            happened_at,
-            killer_name,
-        }) = parse_log_event(&line, &character)
-        {
-            let created = transaction
-                .execute(
-                    "INSERT OR IGNORE INTO death_reports(
-                        happened_at,character_name,killer_name,raw_line,source_file,source_offset
-                     ) VALUES(?,?,?,?,?,?)",
-                    params![
-                        happened_at.to_string(),
-                        character,
-                        killer_name,
-                        line,
-                        source,
-                        line_offset as i64
-                    ],
-                )
-                .map_err(|error| error.to_string())?;
-            if created > 0 {
-                let report_id = transaction.last_insert_rowid();
-                for (index, context_line) in context.iter().enumerate() {
-                    transaction
-                        .execute(
-                            "INSERT INTO death_report_entries(
-                                death_report_id,sequence_number,raw_line
-                             ) VALUES(?,?,?)",
-                            params![report_id, index as i64 + 1, context_line],
-                        )
-                        .map_err(|error| error.to_string())?;
-                }
-                inserted += 1;
-            }
-        }
+        inserted += record_historical_death_event(
+            &transaction,
+            &source,
+            line_offset as i64,
+            &line,
+            &character,
+            parse_log_event(&line, &character),
+            &context,
+        )?;
         context.push_back(line);
         while context.len() > CONTEXT_LINES {
             context.pop_front();
@@ -2050,6 +2106,54 @@ fn scan_death_report_batch(
         .map_err(|error| error.to_string())?;
     transaction.commit().map_err(|error| error.to_string())?;
     Ok((inserted, more))
+}
+
+fn record_historical_death_event(
+    connection: &rusqlite::Connection,
+    source: &str,
+    source_offset: i64,
+    line: &str,
+    character: &str,
+    event: Option<LogEvent>,
+    context: &VecDeque<String>,
+) -> Result<usize, String> {
+    let mut inserted = 0;
+    if let Some(LogEvent::PlayerDeath {
+        happened_at,
+        killer_name,
+    }) = event
+    {
+        let created = connection
+            .execute(
+                "INSERT OR IGNORE INTO death_reports(
+                        happened_at,character_name,killer_name,raw_line,source_file,source_offset
+                     ) VALUES(?,?,?,?,?,?)",
+                params![
+                    happened_at.to_string(),
+                    character,
+                    killer_name,
+                    line,
+                    source,
+                    source_offset
+                ],
+            )
+            .map_err(|error| error.to_string())?;
+        if created > 0 {
+            let report_id = connection.last_insert_rowid();
+            for (index, context_line) in context.iter().enumerate() {
+                connection
+                    .execute(
+                        "INSERT INTO death_report_entries(
+                                death_report_id,sequence_number,raw_line
+                             ) VALUES(?,?,?)",
+                        params![report_id, index as i64 + 1, context_line],
+                    )
+                    .map_err(|error| error.to_string())?;
+            }
+            inserted += 1;
+        }
+    }
+    Ok(inserted)
 }
 
 fn scan_damage_file(database: &Database, path: &Path) -> Result<usize, String> {
@@ -2162,182 +2266,14 @@ fn scan_damage_batch(
             .clone()
             .filter(|event| !suppressed || !is_combat_event(event))
         {
-            match event {
-                LogEvent::Damage {
-                    happened_at,
-                    attacker_name,
-                    mob_name,
-                    attack,
-                    amount,
-                    damage_type,
-                } => {
-                    inserted += record_damage_event(
-                        &transaction,
-                        &source,
-                        line_offset as i64,
-                        line,
-                        &character,
-                        &attacker_name,
-                        happened_at,
-                        &mob_name,
-                        &attack,
-                        amount,
-                        damage_type.as_str(),
-                    )?;
-                }
-                LogEvent::CombatAttempt {
-                    happened_at,
-                    attacker_name,
-                    mob_name,
-                    ..
-                } => {
-                    inserted += record_combat_attempt_start(
-                        &transaction,
-                        &source,
-                        line_offset as i64,
-                        &character,
-                        &attacker_name,
-                        happened_at,
-                        &mob_name,
-                    )?;
-                }
-                LogEvent::PetAttack {
-                    happened_at,
-                    pet_name,
-                    target_name,
-                } => {
-                    inserted += record_pet_evidence(
-                        &transaction,
-                        &source,
-                        line_offset as i64,
-                        &character,
-                        happened_at,
-                        &pet_name,
-                        &target_name,
-                    )?;
-                }
-                LogEvent::ObservedMelee {
-                    happened_at,
-                    subject_name,
-                    target_name,
-                    attack,
-                    amount,
-                } => {
-                    inserted += record_observed_melee_event(
-                        &transaction,
-                        &source,
-                        line_offset as i64,
-                        line,
-                        &character,
-                        happened_at,
-                        &subject_name,
-                        &target_name,
-                        &attack,
-                        amount,
-                    )?;
-                }
-                LogEvent::IncomingDamage {
-                    happened_at,
-                    attacker_name,
-                    target_name,
-                    attack,
-                    amount,
-                } => {
-                    inserted += record_incoming_damage_event(
-                        &transaction,
-                        &source,
-                        line_offset as i64,
-                        line,
-                        &character,
-                        happened_at,
-                        &attacker_name,
-                        &target_name,
-                        &attack,
-                        amount,
-                    )?;
-                }
-                LogEvent::ClericHealCall {
-                    happened_at,
-                    cleric_name,
-                    call_number,
-                    target_name,
-                    channel,
-                    message,
-                } => {
-                    inserted += record_cleric_heal_call(
-                        &transaction,
-                        &source,
-                        line_offset as i64,
-                        line,
-                        &character,
-                        happened_at,
-                        &cleric_name,
-                        call_number,
-                        target_name.as_deref(),
-                        channel.as_str(),
-                        &message,
-                    )?;
-                }
-                LogEvent::GuildSlowCall {
-                    happened_at,
-                    speaker_name,
-                    mob_name,
-                    message,
-                } => {
-                    inserted += record_guild_slow_call(
-                        &transaction,
-                        &source,
-                        line_offset as i64,
-                        line,
-                        &character,
-                        happened_at,
-                        &speaker_name,
-                        &mob_name,
-                        &message,
-                    )?;
-                }
-                LogEvent::MobSlain {
-                    happened_at,
-                    mob_name,
-                    ..
-                } => {
-                    transaction
-                        .execute(
-                            "UPDATE damage_encounters
-                             SET outcome='slain',ended_at=?,last_source_offset=MAX(last_source_offset,?)
-                             WHERE id=(
-                                SELECT id FROM damage_encounters
-                                WHERE source_file=? AND character_name=? COLLATE NOCASE
-                                  AND mob_name=? COLLATE NOCASE AND outcome='active' AND last_source_offset<=?2
-                                ORDER BY last_source_offset DESC LIMIT 1
-                             )",
-                            params![
-                                happened_at.to_string(),
-                                line_offset as i64,
-                                source,
-                                character,
-                                mob_name
-                            ],
-                        )
-                        .map_err(|error| error.to_string())?;
-                }
-                LogEvent::PlayerDeath { happened_at, .. } => {
-                    transaction
-                        .execute(
-                            "UPDATE damage_encounters
-                             SET outcome='playerDeath',ended_at=?,last_source_offset=MAX(last_source_offset,?)
-                             WHERE source_file=? AND character_name=? COLLATE NOCASE AND outcome='active' AND last_source_offset<=?2",
-                            params![
-                                happened_at.to_string(),
-                                line_offset as i64,
-                                source,
-                                character
-                            ],
-                        )
-                        .map_err(|error| error.to_string())?;
-                }
-                _ => {}
-            }
+            inserted += record_historical_combat_event(
+                &transaction,
+                &source,
+                line_offset as i64,
+                line,
+                &character,
+                event,
+            )?;
         }
         if !suppressed {
             if let (Some(tracker), Some(envelope)) = (dot_tracker.as_deref_mut(), envelope) {
@@ -2393,6 +2329,195 @@ fn scan_damage_batch(
         .map_err(|error| error.to_string())?;
     transaction.commit().map_err(|error| error.to_string())?;
     Ok((inserted, more))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_historical_combat_event(
+    connection: &rusqlite::Connection,
+    source: &str,
+    source_offset: i64,
+    line: &str,
+    character: &str,
+    event: LogEvent,
+) -> Result<usize, String> {
+    let mut inserted = 0;
+    match event {
+        LogEvent::Damage {
+            happened_at,
+            attacker_name,
+            mob_name,
+            attack,
+            amount,
+            damage_type,
+        } => {
+            inserted += record_damage_event(
+                connection,
+                source,
+                source_offset,
+                line,
+                character,
+                &attacker_name,
+                happened_at,
+                &mob_name,
+                &attack,
+                amount,
+                damage_type.as_str(),
+            )?;
+        }
+        LogEvent::CombatAttempt {
+            happened_at,
+            attacker_name,
+            mob_name,
+            ..
+        } => {
+            inserted += record_combat_attempt_start(
+                connection,
+                source,
+                source_offset,
+                character,
+                &attacker_name,
+                happened_at,
+                &mob_name,
+            )?;
+        }
+        LogEvent::PetAttack {
+            happened_at,
+            pet_name,
+            target_name,
+        } => {
+            inserted += record_pet_evidence(
+                connection,
+                source,
+                source_offset,
+                character,
+                happened_at,
+                &pet_name,
+                &target_name,
+            )?;
+        }
+        LogEvent::ObservedMelee {
+            happened_at,
+            subject_name,
+            target_name,
+            attack,
+            amount,
+        } => {
+            inserted += record_observed_melee_event(
+                connection,
+                source,
+                source_offset,
+                line,
+                character,
+                happened_at,
+                &subject_name,
+                &target_name,
+                &attack,
+                amount,
+            )?;
+        }
+        LogEvent::IncomingDamage {
+            happened_at,
+            attacker_name,
+            target_name,
+            attack,
+            amount,
+        } => {
+            inserted += record_incoming_damage_event(
+                connection,
+                source,
+                source_offset,
+                line,
+                character,
+                happened_at,
+                &attacker_name,
+                &target_name,
+                &attack,
+                amount,
+            )?;
+        }
+        LogEvent::ClericHealCall {
+            happened_at,
+            cleric_name,
+            call_number,
+            target_name,
+            channel,
+            message,
+        } => {
+            inserted += record_cleric_heal_call(
+                connection,
+                source,
+                source_offset,
+                line,
+                character,
+                happened_at,
+                &cleric_name,
+                call_number,
+                target_name.as_deref(),
+                channel.as_str(),
+                &message,
+            )?;
+        }
+        LogEvent::GuildSlowCall {
+            happened_at,
+            speaker_name,
+            mob_name,
+            message,
+        } => {
+            inserted += record_guild_slow_call(
+                connection,
+                source,
+                source_offset,
+                line,
+                character,
+                happened_at,
+                &speaker_name,
+                &mob_name,
+                &message,
+            )?;
+        }
+        LogEvent::MobSlain {
+            happened_at,
+            mob_name,
+            ..
+        } => {
+            connection
+                        .execute(
+                            "UPDATE damage_encounters
+                             SET outcome='slain',ended_at=?,last_source_offset=MAX(last_source_offset,?)
+                             WHERE id=(
+                                SELECT id FROM damage_encounters
+                                WHERE source_file=? AND character_name=? COLLATE NOCASE
+                                  AND mob_name=? COLLATE NOCASE AND outcome='active' AND last_source_offset<=?2
+                                ORDER BY last_source_offset DESC LIMIT 1
+                             )",
+                            params![
+                                happened_at.to_string(),
+                                source_offset,
+                                source,
+                                character,
+                                mob_name
+                            ],
+                        )
+                        .map_err(|error| error.to_string())?;
+        }
+        LogEvent::PlayerDeath { happened_at, .. } => {
+            connection
+                        .execute(
+                            "UPDATE damage_encounters
+                             SET outcome='playerDeath',ended_at=?,last_source_offset=MAX(last_source_offset,?)
+                             WHERE source_file=? AND character_name=? COLLATE NOCASE AND outcome='active' AND last_source_offset<=?2",
+                            params![
+                                happened_at.to_string(),
+                                source_offset,
+                                source,
+                                character
+                            ],
+                        )
+                        .map_err(|error| error.to_string())?;
+        }
+        _ => {}
+    }
+    Ok(inserted)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3367,21 +3492,6 @@ fn process_log(
     process_log_internal(database, path, offsets, last_mob, None).map(|changes| changes.any)
 }
 
-fn process_log_with_dots(
-    database: &Database,
-    path: &Path,
-    offsets: &mut HashMap<PathBuf, u64>,
-    last_mob: &mut HashMap<PathBuf, String>,
-    dot_tracker: &mut DotTracker,
-) -> Result<PollChanges, String> {
-    process_log_internal(database, path, offsets, last_mob, Some(dot_tracker)).map(|live| {
-        PollChanges {
-            changed: live.any,
-            live,
-        }
-    })
-}
-
 fn flush_live_ticks(database: &Database, tracker: &mut DotTracker) -> Result<usize, String> {
     let checkpoint = tracker.checkpoint();
     let result = (|| {
@@ -3427,10 +3537,34 @@ fn process_log_internal_mode(
     process_log_internal_session(database, path, offsets, last_mob, dot_tracker, shadow, None)
 }
 
-// The long-lived connection remains a disposable benchmark experiment until
-// database restore and watcher restart coordinate every open writer handle.
-// The installed watcher continues to pass None and open bounded connections.
+// The watcher owns one reusable writer connection. Restores are now staged
+// and applied on restart before any runtime handles exist.
 fn process_log_internal_session(
+    database: &Database,
+    path: &Path,
+    offsets: &mut HashMap<PathBuf, u64>,
+    last_mob: &mut HashMap<PathBuf, String>,
+    dot_tracker: Option<&mut DotTracker>,
+    shadow: bool,
+    reusable_connection: Option<&mut rusqlite::Connection>,
+) -> Result<LiveChangeSet, String> {
+    process_log_internal_session_with_history(
+        database,
+        path,
+        offsets,
+        last_mob,
+        dot_tracker,
+        shadow,
+        reusable_connection,
+        ingestion_coordinator::unified_history_enabled(),
+    )
+}
+
+// The explicit argument lets disposable parity fixtures run the two modes
+// side by side without changing global process settings. Production still
+// uses the existing opt-in environment gate above.
+#[allow(clippy::too_many_arguments)]
+fn process_log_internal_session_with_history(
     database: &Database,
     path: &Path,
     offsets: &mut HashMap<PathBuf, u64>,
@@ -3438,6 +3572,7 @@ fn process_log_internal_session(
     mut dot_tracker: Option<&mut DotTracker>,
     shadow: bool,
     reusable_connection: Option<&mut rusqlite::Connection>,
+    coordinate_history: bool,
 ) -> Result<LiveChangeSet, String> {
     let offset_before = offsets.get(path).copied();
     let mob_before = last_mob.get(path).cloned();
@@ -3450,6 +3585,7 @@ fn process_log_internal_session(
         dot_tracker.as_deref_mut(),
         shadow,
         reusable_connection,
+        coordinate_history,
     );
     if result.is_err() {
         match offset_before {
@@ -3475,6 +3611,7 @@ fn process_log_internal_session(
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process_log_batch(
     database: &Database,
     path: &Path,
@@ -3483,6 +3620,7 @@ fn process_log_batch(
     mut dot_tracker: Option<&mut DotTracker>,
     shadow: bool,
     reusable_connection: Option<&mut rusqlite::Connection>,
+    coordinate_history: bool,
 ) -> Result<LiveChangeSet, String> {
     let batch_started = Instant::now();
     let generation_writer = super::log_source_identity::generation_writer_enabled(database);
@@ -3572,6 +3710,13 @@ fn process_log_batch(
         batch.bytes_read = read_bytes;
     }
     let character = character_from_log(path).unwrap_or_else(|| "Unknown".into());
+    // Give visible charts a bounded head start before taking the writer gate,
+    // but only at a short caught-up batch. A saturated parser must drain
+    // promptly because every chart depends on the committed event frontier.
+    // Never hold an SQLite transaction or its writer guard during this wait.
+    let caught_up =
+        !read_limited && line_offset.saturating_add(read_bytes) >= size && read_bytes <= 32 * 1024;
+    database.yield_to_chart_reads(caught_up);
     let wait_started = metrics.as_ref().map(|_| Instant::now());
     let _writer_guard = database.writer_guard();
     let hold_started = metrics.as_ref().map(|_| Instant::now());
@@ -3644,6 +3789,12 @@ fn process_log_batch(
         .filter(|_| generation_writer)
         .map(|observation| observation.event_key.as_str())
         .unwrap_or(&physical_path);
+    let mut aligned_history = if !shadow && dot_tracker.is_some() && coordinate_history {
+        ingestion_coordinator::HistoryFrontier::aligned(&transaction, source_file)?
+            .filter(|frontier| frontier.offset == line_offset)
+    } else {
+        None
+    };
     let suppression_started = metrics.as_ref().map(|_| Instant::now());
     let purged_ranges =
         load_suppressed_combat_ranges(&transaction, source_file, line_offset as i64)?;
@@ -3666,6 +3817,16 @@ fn process_log_batch(
         tracing::warn!(source_file = %source_file, line_offset, bytes = oversized, "skipped oversized complete log record");
         if let Some(tracker) = dot_tracker.as_deref_mut() {
             tracker.clear_attribution();
+        }
+        if let Some(frontier) = aligned_history.as_mut() {
+            frontier.record_death(
+                &transaction,
+                source_file,
+                line_offset,
+                &format!("[Oversized log record: {oversized} bytes]"),
+                &character,
+                None,
+            )?;
         }
         line_offset += oversized;
         complete_lines += 1;
@@ -3692,6 +3853,16 @@ fn process_log_batch(
         let parse_started = metrics.as_ref().map(|_| Instant::now());
         let envelope = parse_envelope(line);
         let event = envelope.and_then(|(at, body)| parse_event_body(at, body, &character));
+        if let Some(frontier) = aligned_history.as_mut() {
+            frontier.record_death(
+                &transaction,
+                source_file,
+                line_offset,
+                line,
+                &character,
+                event.as_ref(),
+            )?;
+        }
         if let (Some(batch), Some(start)) = (metrics.as_mut(), parse_started) {
             batch.parse += start.elapsed();
             batch.lines += 1;
@@ -3758,6 +3929,9 @@ fn process_log_batch(
     }
     if read_limited {
         changes.backlog = true;
+    }
+    if let Some(frontier) = aligned_history {
+        frontier.persist(&transaction, source_file, &character, line_offset, size)?;
     }
     if let Some(observation) = &shadow_observation {
         let state = dot_tracker
@@ -4865,6 +5039,53 @@ mod tests {
     use std::{collections::HashMap, fs, io::Write};
 
     #[test]
+    fn committed_notifications_bound_raid_event_rate_and_flush_trailing_scopes() {
+        use super::{CommittedNotifications, LiveChangeSet};
+        use std::time::{Duration, Instant};
+        let mut notifications = CommittedNotifications::default();
+        let start = Instant::now();
+        let mut sent = 0;
+        for millisecond in 0..1000 {
+            notifications.record(LiveChangeSet {
+                any: true,
+                damage: true,
+                loot: millisecond == 42,
+                ..Default::default()
+            });
+            if let Some(changes) =
+                notifications.take_due(start + Duration::from_millis(millisecond), true)
+            {
+                assert!(changes.damage);
+                if millisecond == 250 {
+                    assert!(changes.loot);
+                }
+                sent += 1;
+            }
+        }
+        assert_eq!(sent, 4);
+        assert!(
+            notifications
+                .take_due(start + Duration::from_millis(999), false)
+                .unwrap()
+                .damage
+        );
+        assert!(notifications
+            .take_due(start + Duration::from_millis(1000), false)
+            .is_none());
+        notifications.record(LiveChangeSet {
+            any: true,
+            shell: true,
+            ..Default::default()
+        });
+        assert!(
+            notifications
+                .take_due(start + Duration::from_millis(1001), false)
+                .unwrap()
+                .shell
+        );
+    }
+
+    #[test]
     fn watcher_notifications_are_bounded_and_coalesced() {
         let (sender, receiver) = coalescing_watch_channel();
         assert!(sender.try_send("first append").is_ok());
@@ -4937,6 +5158,56 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM damage_events", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, super::LIVE_BATCH_LINES + 118);
+    }
+
+    #[test]
+    fn chart_priority_yields_on_short_append_but_does_not_delay_backlog() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::open(directory.path().join("loot.db")).unwrap();
+        database.migrate().unwrap();
+        // The opt-out is also used by the matched benchmark control.
+        if !database.chart_priority_stats().enabled {
+            return;
+        }
+        let log = directory.path().join("eqlog_Tester_P1999Green.txt");
+        let line = "[Sat Sep 05 10:00:00 2026] You crush a frost giant for 1 points of damage.\r\n";
+        fs::write(&log, line).unwrap();
+        let mut offsets = HashMap::from([(log.clone(), 0)]);
+        let mut mobs = HashMap::new();
+        let lease = database.begin_chart_read().unwrap();
+        assert_eq!(
+            super::history_batch_pause(&database),
+            std::time::Duration::from_millis(500)
+        );
+        super::process_log_internal(&database, &log, &mut offsets, &mut mobs, None).unwrap();
+        assert_eq!(database.chart_priority_stats().writer_yields, 1);
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&log)
+            .unwrap()
+            .write_all(line.repeat(1000).as_bytes())
+            .unwrap();
+        let first =
+            super::process_log_internal(&database, &log, &mut offsets, &mut mobs, None).unwrap();
+        assert!(first.backlog);
+        assert_eq!(database.chart_priority_stats().writer_yields, 1);
+        assert!(database.chart_priority_stats().backlog_preemptions > 0);
+        drop(lease);
+        assert!(!database.chart_read_active());
+        assert!(database.chart_demand_recent());
+        while super::process_log_internal(&database, &log, &mut offsets, &mut mobs, None)
+            .unwrap()
+            .backlog
+        {}
+        let connection = database.connect().unwrap();
+        assert_eq!(offsets[&log], fs::metadata(&log).unwrap().len());
+        assert_eq!(
+            connection
+                .query_row("SELECT COUNT(*) FROM damage_events", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            1001
+        );
     }
 
     #[test]

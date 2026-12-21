@@ -38,6 +38,8 @@ Schema 66 adds only the singleton source identity mode with the default `legacy`
 
 Schema 67 adds only two range-end indexes, one limited to protected encounters and one on purged ranges. The protected and purged rows, original uniqueness constraints, and retention behavior remain unchanged. The schema-66 code can continue to read the database in legacy mode, ignoring the added indexes. Do not drop the indexes while running the schema-67 query path.
 
+The December 21 chart-priority scheduling policy requires no database schema change. Set `ELT_CHART_READ_PRIORITY=0` before restarting the current executable to restore the prior writer scheduling policy. It does not change the committed cursor, combat event identity, or retention. Full combat chart and bar reads are prioritized over background history/summary work; a saturated live writer is not deliberately paused because chart freshness depends on its committed frontier.
+
 The initial changes preserve schema 58; subsequent migrations 59 and 60 only add indexes. No data rewrites or retention changes are required. Reverting application code does not revert or delete user records. A confirmed proc can now link its `proc_occurrences.damage_event_id` to an existing original damage event instead of a synthetic `proc://` row. The old build can still read the damage amount and proc summary, but the old detailed source label does not recognize that linked original event as a proc.
 
 | Commit | Purpose |

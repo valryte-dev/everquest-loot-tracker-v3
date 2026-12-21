@@ -5,6 +5,7 @@ mod damage_analytics;
 mod damage_meter;
 mod data;
 mod database_management;
+mod database_restore;
 mod diagnostics;
 mod dot_tracking;
 mod dot_training;
@@ -47,7 +48,7 @@ use serde_json::Value;
 use std::{
     path::PathBuf,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant},
@@ -79,6 +80,7 @@ pub struct AppState {
     spell_catalog: SpellCatalog,
     revision: Arc<AtomicU64>,
     tasks: system_tasks::TaskRegistry,
+    restore_in_progress: AtomicBool,
     global_combat_cache: GlobalCombatCache,
 }
 
@@ -96,13 +98,23 @@ pub struct BootstrapStatus {
 impl AppState {
     pub fn initialize() -> Result<Self, String> {
         let database_path = paths::database_path().map_err(|error| error.to_string())?;
+        let instance_lock = database_restore::acquire_instance(&database_path)?;
+        let restore_notice = database_restore::apply_pending(&database_path)?;
         let legacy_database = database_path.exists();
-        let database = Database::open(&database_path).map_err(|error| error.to_string())?;
+        let database = Database::open(&database_path)
+            .map_err(|error| error.to_string())?
+            .with_instance_lock(instance_lock);
         let schema_version = database.migrate().map_err(|error| error.to_string())?;
         data::sync_normalized_models(&database)?;
         let spell_catalog =
             SpellCatalog::open(paths::spell_database_path().map_err(|error| error.to_string())?)?;
         clear_current_group(&database)?;
+        let tasks = system_tasks::TaskRegistry::default();
+        if let Some(detail) = restore_notice {
+            tracing::info!(%detail, "Offline database restore");
+            tasks.start("database-restore", "Database restore", &detail, None);
+            tasks.finish("database-restore", &Ok(serde_json::json!({})), &detail);
+        }
         Ok(Self {
             database,
             database_path,
@@ -110,7 +122,8 @@ impl AppState {
             legacy_database,
             spell_catalog,
             revision: Arc::new(AtomicU64::new(1)),
-            tasks: system_tasks::TaskRegistry::default(),
+            tasks,
+            restore_in_progress: AtomicBool::new(false),
             global_combat_cache: Arc::new(Mutex::new(GlobalCombatCacheState::default())),
         })
     }
@@ -1074,14 +1087,59 @@ pub async fn mutate_app(
             .map_err(|error| error.to_string())??;
             serde_json::to_value(result).map_err(|error| error.to_string())
         }
-        "database.restore" => services::restore(
-            &state.database,
-            request
-                .payload
-                .get("path")
-                .and_then(Value::as_str)
-                .ok_or("path is required")?,
-        ),
+        "database.restore" => {
+            let selected = PathBuf::from(
+                request
+                    .payload
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .ok_or("path is required")?,
+            );
+            let target = state.database_path.clone();
+            if state.restore_in_progress.swap(true, Ordering::AcqRel) {
+                return Err("A database restore is already being prepared".into());
+            }
+            let tasks = state.tasks.clone();
+            let handle = app_handle.clone();
+            tasks.start(
+                "database-restore",
+                "Preparing database restore",
+                "Validating and copying selected backup",
+                None,
+            );
+            let _ = handle.emit("system-task-changed", "database-restore");
+            let result = tauri::async_runtime::spawn_blocking(move || {
+                let mut last_emit = Instant::now();
+                let result = database_restore::stage(&target, &selected, |done, total| {
+                    tasks.progress(
+                        "database-restore",
+                        "Copying backup pages",
+                        Some(done),
+                        Some(total),
+                    );
+                    if last_emit.elapsed() >= Duration::from_millis(250) || done == total {
+                        let _ = handle.emit("system-task-changed", "database-restore");
+                        last_emit = Instant::now();
+                    }
+                })
+                .map(|_| serde_json::json!({"restartRequired":true}));
+                tasks.finish(
+                    "database-restore",
+                    &result,
+                    "Backup staged; restarting safely",
+                );
+                let _ = handle.emit("system-task-changed", "database-restore");
+                result
+            })
+            .await
+            .unwrap_or_else(|error| Err(error.to_string()));
+            if result.is_ok() {
+                app_handle.request_restart();
+            } else {
+                state.restore_in_progress.store(false, Ordering::Release);
+            }
+            result
+        }
         _ => data::mutate(&state.database, &request.action, &request.payload),
     };
     if result.is_ok() {

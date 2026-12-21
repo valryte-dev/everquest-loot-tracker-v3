@@ -266,6 +266,10 @@ pub struct DiagnosticsSnapshot {
     writer_wait_p95_upper_ms: Option<u64>,
     transaction_p95_upper_ms: Option<u64>,
     max_writer_hold_ms: f64,
+    chart_read_priority: bool,
+    chart_writer_yields: u64,
+    chart_writer_yield_ms: f64,
+    chart_backlog_preemptions: u64,
     service_lines_per_second: f64,
     recent_lines_per_second: f64,
     recent_rates: Vec<f64>,
@@ -314,6 +318,7 @@ pub(super) fn diagnostics(
     } else {
         0.0
     };
+    let chart_priority = database.chart_priority_stats();
     Ok(DiagnosticsSnapshot {
         enabled: enabled(),
         committed_batches: total.committed_batches,
@@ -323,6 +328,10 @@ pub(super) fn diagnostics(
         writer_wait_p95_upper_ms: total.writer_wait_histogram.p95_upper_ms(),
         transaction_p95_upper_ms: total.transaction_histogram.p95_upper_ms(),
         max_writer_hold_ms: total.max_writer_hold_us as f64 / 1000.0,
+        chart_read_priority: chart_priority.enabled,
+        chart_writer_yields: chart_priority.writer_yields,
+        chart_writer_yield_ms: chart_priority.writer_yield_ms,
+        chart_backlog_preemptions: chart_priority.backlog_preemptions,
         service_lines_per_second: if total.transaction_us > 0 {
             total.complete_lines as f64 / (total.transaction_us as f64 / 1_000_000.0)
         } else {

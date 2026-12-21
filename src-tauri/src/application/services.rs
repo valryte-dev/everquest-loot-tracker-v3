@@ -3,7 +3,7 @@ use encoding_rs::WINDOWS_1252;
 use reqwest::blocking::Client;
 use rusqlite::{
     backup::{Backup, StepResult},
-    params, Connection, OpenFlags, OptionalExtension,
+    params, Connection, OptionalExtension,
 };
 use semver::Version;
 use serde_json::{json, Value};
@@ -22,7 +22,7 @@ use tauri::Emitter;
 use tiny_http::{Header, Method, Response, Server};
 
 use super::{data, model_pack, spawn_timers};
-use crate::infrastructure::database::{Database, LogSourceMode};
+use crate::infrastructure::database::Database;
 
 const LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/valryte-dev/everquest-loot-tracker-v3/releases/latest";
@@ -487,15 +487,7 @@ pub fn export_wts(database: &Database, group_id: i64) -> Result<Value, String> {
     )
 }
 
-fn online_backup(source: &Connection, destination_path: &Path) -> Result<(), String> {
-    let mut destination = Connection::open(destination_path).map_err(sql)?;
-    let backup = Backup::new(source, &mut destination).map_err(sql)?;
-    backup
-        .run_to_completion(256, Duration::from_millis(5), None)
-        .map_err(sql)
-}
-
-fn validate_database(connection: &Connection) -> Result<(), String> {
+pub(super) fn validate_database(connection: &Connection) -> Result<(), String> {
     let result: String = connection
         .query_row("PRAGMA quick_check", [], |row| row.get(0))
         .map_err(sql)?;
@@ -565,54 +557,6 @@ fn prune_older_database_backups(current: &Path) -> Result<(), String> {
     Ok(())
 }
 
-pub fn restore(database: &Database, backup_path: &str) -> Result<Value, String> {
-    let backup_path = PathBuf::from(backup_path);
-    if !backup_path.is_file() {
-        return Err("The selected backup file does not exist".into());
-    }
-    let target_path = database_path(database)?;
-    if fs::canonicalize(&backup_path).map_err(err)?
-        == fs::canonicalize(&target_path).map_err(err)?
-    {
-        return Err("Choose a backup file, not the active database".into());
-    }
-
-    let backup_source =
-        Connection::open_with_flags(&backup_path, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(sql)?;
-    let backup_mode =
-        Database::read_source_mode(&backup_source).map_err(|error| error.to_string())?;
-    if backup_mode != database.source_mode() || backup_mode == LogSourceMode::Canonical {
-        // Open handles and in-memory cursors belong to the current database.
-        // Do not replace them with a different identity model or roll back a
-        // canonical generation while its writer is running. A coordinated
-        // offline restore/restart is a separate cutover gate.
-        return Err("This backup requires an offline log-source-compatible restore. The active database was not changed.".into());
-    }
-    validate_database(&backup_source)?;
-
-    let recovery_path = target_path.with_file_name(format!(
-        "loot-tracker-pre-restore-{}.db",
-        Local::now().format("%Y%m%d-%H%M%S")
-    ));
-    let current = database.connect().map_err(|error| error.to_string())?;
-    online_backup(&current, &recovery_path)?;
-    drop(current);
-
-    let mut target = database.connect().map_err(|error| error.to_string())?;
-    let restore = Backup::new(&backup_source, &mut target).map_err(sql)?;
-    restore
-        .run_to_completion(256, Duration::from_millis(5), None)
-        .map_err(sql)?;
-    drop(restore);
-    validate_database(&target)?;
-    drop(target);
-    database.migrate().map_err(|error| error.to_string())?;
-    Ok(json!({
-        "path":target_path.display().to_string(),
-        "restoredFrom":backup_path.display().to_string(),
-        "recoveryBackup":recovery_path.display().to_string()
-    }))
-}
 fn database_path(database: &Database) -> Result<PathBuf, String> {
     let c = database.connect().map_err(|e| e.to_string())?;
     let path: String = c
@@ -952,7 +896,7 @@ fn sql(e: rusqlite::Error) -> String {
 mod tests {
     use super::{
         asset_response_body, auction_bytes, backup, output_directory, preferred_release_asset,
-        prune_older_database_backups, restore, version_is_newer, web_route, write_social, WebRoute,
+        prune_older_database_backups, version_is_newer, web_route, write_social, WebRoute,
     };
     use crate::infrastructure::database::Database;
     use serde_json::json;
@@ -981,7 +925,7 @@ mod tests {
     }
 
     #[test]
-    fn online_backup_and_restore_preserve_a_recovery_copy() {
+    fn online_backup_and_offline_restore_preserve_a_recovery_copy() {
         let directory = tempfile::tempdir().unwrap();
         let database = Database::open(directory.path().join("loot.db")).unwrap();
         database.migrate().unwrap();
@@ -1005,8 +949,13 @@ mod tests {
             .unwrap();
         drop(connection);
 
-        let restore_result = restore(&database, backup_path).unwrap();
-        let recovery_path = restore_result["recoveryBackup"].as_str().unwrap();
+        let target = directory.path().join("loot.db");
+        let _instance = super::super::database_restore::acquire_instance(&target).unwrap();
+        super::super::database_restore::stage(&target, Path::new(backup_path), |_, _| {}).unwrap();
+        let restore_result = super::super::database_restore::apply_pending(&target)
+            .unwrap()
+            .unwrap();
+        let recovery_path = restore_result.split("Recovery backup: ").nth(1).unwrap();
         assert!(Path::new(recovery_path).is_file());
         let connection = database.connect().unwrap();
         let restored: String = connection
@@ -1020,7 +969,7 @@ mod tests {
     }
 
     #[test]
-    fn online_restore_refuses_a_canonical_backup_before_modifying_the_active_database() {
+    fn staged_restore_refuses_a_canonical_backup_before_modifying_the_active_database() {
         let directory = tempfile::tempdir().unwrap();
         let database = Database::open(directory.path().join("loot.db")).unwrap();
         database.migrate().unwrap();
@@ -1044,8 +993,13 @@ mod tests {
             )
             .unwrap();
         drop(source);
-        let error = restore(&database, source_path.to_str().unwrap()).unwrap_err();
-        assert!(error.contains("offline log-source-compatible restore"));
+        let error = super::super::database_restore::stage(
+            &directory.path().join("loot.db"),
+            &source_path,
+            |_, _| {},
+        )
+        .unwrap_err();
+        assert!(error.contains("unsupported canonical log-source mode"));
         let unchanged: String = database
             .connect()
             .unwrap()

@@ -149,7 +149,7 @@ export function DamageMeterPanel({row,now,embedded=false,ultraCompact=false}:{ro
  const duration=Math.max(1,Math.floor((encounterEnd-stamp(row.startedAt))/1000));
  const players=rankMeterPlayers(row.players,row.totalDamage,encounterEnd);
  const names=players.slice(0,6).map(player=>player.name);
- const meter=useLiveEncounterQuery(row.id,[row.hitCount,row.totalDamage,row.spellDamage,row.lastDamageAt,row.procCount||0,row.outcome,names.join("|")].join(":"),!ultraCompact,row.players.length>=40||row.hitCount>=2000?1500:500,async id=>({...(await getDamageMeterSnapshot(id,names)),names}));
+ const meter=useLiveEncounterQuery(row.id,[row.hitCount,row.totalDamage,row.spellDamage,row.lastDamageAt,row.procCount||0,row.outcome,names.join("|")].join(":"),!ultraCompact,row.players.length>=40||row.hitCount>=2000?750:500,async id=>({...(await getDamageMeterSnapshot(id,names)),names}),row.outcome==="active");
  const incomingTargets=rankIncomingTargets(row.damageTargets||[]);
  const shares=new Map(previousShares.current);
  const effectsByPlayer=useMemo(()=>{const grouped=groupPlayerSpellMetrics(row.spellMetrics||[]),totals=summarizeMeterPlayerEffects(row,meter?.directSpells||[],grouped);return new Map(row.players.map(player=>{

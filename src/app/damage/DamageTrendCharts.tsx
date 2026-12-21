@@ -29,7 +29,8 @@ const TrendChart=memo(function TrendChart({title,sub,unit,points,names}:{title:s
 
 export const DamageTrendCharts=memo(function DamageTrendCharts({cumulative:totals,recent,names,durationSeconds}:{cumulative:MeterTrendPoint[];recent:MeterSecondDamageBucket[];names:string[];durationSeconds:number}){
  const cumulative=useMemo(()=>totals.map(point=>({second:point.second,values:point.totals})),[totals]);
- const rolling=useMemo(()=>buildRollingDpsFromSeconds(recent,names,durationSeconds).map(point=>({second:point.second,values:point.dps})),[recent,names.join("|"),durationSeconds]);
+ const chartDuration=Math.max(durationSeconds,totals.at(-1)?.second||0);
+ const rolling=useMemo(()=>buildRollingDpsFromSeconds(recent,names,chartDuration).map(point=>({second:point.second,values:point.dps})),[recent,names.join("|"),chartDuration]);
  if(!totals.length||!names.length)return null;
  return <section className="meter-trend-grid">
   <TrendChart title="Cumulative damage" sub="Total damage by fighter" unit="DMG" points={cumulative} names={names}/>

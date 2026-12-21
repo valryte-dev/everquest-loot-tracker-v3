@@ -50,6 +50,7 @@ pub struct DamageMeterSnapshot {
 }
 
 pub fn load_momentum(database: &Database, id: i64) -> Result<Vec<MomentumDamageBucket>, String> {
+    let _chart_read = database.begin_chart_read();
     let connection = database.connect().map_err(|error| error.to_string())?;
     let mut statement = connection.prepare(
         "SELECT e.happened_at,SUM(e.damage),
@@ -158,6 +159,7 @@ pub fn load(
     id: i64,
     names: Vec<String>,
 ) -> Result<DamageMeterSnapshot, String> {
+    let _chart_read = database.begin_chart_read();
     if names.len() > 6 || names.iter().any(|name| name.is_empty() || name.len() > 256) {
         return Err("Choose at most six valid chart fighters".into());
     }

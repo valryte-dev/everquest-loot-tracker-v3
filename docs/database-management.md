@@ -61,3 +61,13 @@ A future cleanup action must:
 9. Keep a recovery backup until the optimized database passes integrity and feature checks.
 
 Deletion alone does not immediately reduce the database file on disk. It makes pages reusable by future writes. Shrinking the physical file is a separate, more expensive operation.
+
+## Restoring a backup
+
+Use System → Database safety → Restore and restart. Select a backup, close any older Tracker instances, and confirm. The running application validates and stages a private copy, showing SQLite page-copy progress; it does not overwrite the database while ingestion is active.
+
+The app restarts after staging. Before the watcher starts, it obtains exclusive database access, creates a verified recovery snapshot of the current database, applies the staged backup, and checks the result. Startup can take longer than usual for a large database. A restore interrupted during application rolls back from the saved recovery snapshot on the next launch.
+
+The startup system message reports the recovery path, in a unique `loot-tracker.db.restore-archive-…` directory beside the database. The archive contains `recovery.db` (the pre-restore database) and `selected.db` (the staged backup). These are intentionally separate from the one ordinary rolling backup. Keep the recovery until the restored data has been checked.
+
+If startup explicitly reports an incomplete or inaccessible pending restore, close all Tracker instances and preserve the entire `loot-tracker.db.restore-pending` directory for diagnosis. Do not delete it or replace the database manually while the app is running.

@@ -263,9 +263,10 @@ function ActiveDotsPanel({row,now}:{row:DamageEncounter;now:number}){
 }
 
 function LiveTelemetry({row,duration}:{row:DamageEncounter;duration:number}){
- const events=useLiveEncounterQuery(row.id,`${row.hitCount}:${row.totalDamage}:${row.lastDamageAt}:${row.outcome}`,true,row.players.length>=40?1000:250,getDamageMomentumSnapshot)||[];
- const series=useMemo(()=>buildLiveDpsSeries(events,row.character,row.startedAt,duration),[events,row.character,row.startedAt,duration]);
- const bursts=useMemo(()=>buildDamageBurstSeries(events,row.character,row.startedAt,duration),[events,row.character,row.startedAt,duration]);
+ const events=useLiveEncounterQuery(row.id,`${row.hitCount}:${row.totalDamage}:${row.lastDamageAt}:${row.outcome}`,true,row.players.length>=40?500:250,getDamageMomentumSnapshot,row.outcome==="active")||[];
+ const chartDuration=Math.max(duration,Math.ceil((time(events.at(-1)?.happenedAt||row.startedAt)-time(row.startedAt))/1000));
+ const series=useMemo(()=>buildLiveDpsSeries(events,row.character,row.startedAt,chartDuration),[events,row.character,row.startedAt,chartDuration]);
+ const bursts=useMemo(()=>buildDamageBurstSeries(events,row.character,row.startedAt,chartDuration),[events,row.character,row.startedAt,chartDuration]);
  const groupPeak=Math.max(0,...series.map(point=>point.group)),myPeak=Math.max(0,...series.map(point=>point.me)),burstPeak=Math.max(1,...bursts.map(point=>point.group)),latestBurst=bursts.at(-1)||{group:0,me:0},scale=Math.max(1,groupPeak,myPeak);
  const w=820,h=132,l=42,r=14,t=16,b=23,pw=w-l-r,ph=h-t-b;
  const x=(index:number)=>l+(series.length<=1?0:index/(series.length-1))*pw,y=(value:number)=>t+ph-value/scale*ph;
