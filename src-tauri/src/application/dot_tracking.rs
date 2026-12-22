@@ -19,6 +19,7 @@ const GLOW_WINDOW_SECONDS: i64 = 3;
 const CAST_FALLBACK_WINDOW_SECONDS: i64 = 15;
 const CAST_RESOLUTION_TOLERANCE_MILLISECONDS: i64 = 2_000;
 const MAX_SHADOW_BOUNDARY_BYTES: usize = 16 * 1024;
+const PROC_WEAPON_HINT_MAX_AGE_SECONDS: i64 = 15 * 60;
 
 struct CompiledProfile {
     profile: CombatSpellProfile,
@@ -65,6 +66,10 @@ struct PendingProc {
     tick_interval_seconds: u32,
     tick_count: Option<u32>,
     allow_observed_caster: bool,
+    #[serde(default)]
+    catalog_supported: bool,
+    #[serde(default)]
+    fresh_dot_weapon: bool,
 }
 
 pub struct DotTracker {
@@ -226,7 +231,9 @@ impl DotTracker {
         let preceding_non_melee = self.recent_non_melee.take();
         let mut changed = 0;
         if let Some(pending) = self.pending_proc.take() {
-            if pending.source == source {
+            if pending.source == source
+                && (0..=1).contains(&(happened_at - pending.happened_at).num_seconds())
+            {
                 let combat_actor = match event {
                     Some(LogEvent::CombatAttempt {
                         attacker_name,
@@ -262,15 +269,32 @@ impl DotTracker {
                             .preceding_non_melee
                             .as_ref()
                             .is_some_and(|damage| pending.direct_damage == Some(damage.amount));
-                    if logged_proc_damage_confirms_local
-                        || combat_actor.eq_ignore_ascii_case(character)
-                    {
+                    let local_attack = combat_actor.eq_ignore_ascii_case(character);
+                    let confirmed = pending.catalog_supported
+                        && (logged_proc_damage_confirms_local
+                            || (local_attack
+                                && (pending.preceding_non_melee.is_some()
+                                    || pending.fresh_dot_weapon)));
+                    if confirmed {
                         changed += record_proc_occurrence(
                             connection,
                             &pending,
                             source_offset,
                             character,
                             character,
+                        )?;
+                    } else if local_attack {
+                        // A nearby attack does not establish spell ownership. Retain
+                        // the landing for inspection without manufacturing damage.
+                        changed += record_unattributed_landing(
+                            connection,
+                            source,
+                            pending.source_offset,
+                            character,
+                            pending.happened_at,
+                            &pending.target_name,
+                            &pending.spell_name,
+                            None,
                         )?;
                     }
                 }
@@ -381,13 +405,28 @@ impl DotTracker {
                     .ok()
                     .flatten()
             });
-            let equipped = if preceding_non_melee.is_some() {
-                proc_catalog::resolve_source(connection, character, &candidate_names)
+            let needs_weapon_hint = preceding_non_melee.is_some()
+                || matches.iter().any(|(profile, _)| {
+                    profile.damage_kind == "dot" && profile.instant_item_effect
+                });
+            let equipped =
+                if direct_cast_name.is_none() && glow_caster.is_none() && needs_weapon_hint {
+                    proc_catalog::resolve_equipped_source(
+                        connection,
+                        character,
+                        &candidate_names,
+                        happened_at,
+                    )
                     .ok()
                     .flatten()
-            } else {
-                None
-            };
+                    .filter(|(_, captured_at)| {
+                        (0..=PROC_WEAPON_HINT_MAX_AGE_SECONDS)
+                            .contains(&(happened_at - *captured_at).num_seconds())
+                    })
+                    .map(|(source, _)| source)
+                } else {
+                    None
+                };
             let selected_name = direct_cast_name
                 .as_deref()
                 .or_else(|| clicked.as_ref().map(|value| value.spell_name.as_str()))
@@ -471,7 +510,7 @@ impl DotTracker {
                     let matched_damage = preceding_non_melee.clone().filter(|damage| {
                         damage.source == source
                             && damage.target_name.eq_ignore_ascii_case(&target)
-                            && happened_at >= damage.happened_at
+                            && happened_at == damage.happened_at
                     });
                     if profile.observed_source_kind.as_deref() == Some("item_click_only") {
                         changed += record_unattributed_landing(
@@ -485,21 +524,25 @@ impl DotTracker {
                             profile.observed_source_name.as_deref(),
                         )?;
                     } else {
-                        let resolved_source = equipped
-                            .as_ref()
-                            .or(clicked.as_ref())
-                            .map(|value| value.item_name.clone())
-                            .or_else(|| {
-                                proc_catalog::resolve_source(
-                                    connection,
-                                    character,
-                                    std::slice::from_ref(&profile.spell_name),
-                                )
-                                .ok()
-                                .flatten()
-                                .map(|value| value.item_name)
-                            })
-                            .or(profile.observed_source_name.clone());
+                        let equipped_match = equipped.as_ref().filter(|value| {
+                            value.spell_name.eq_ignore_ascii_case(&profile.spell_name)
+                        });
+                        let proc_only =
+                            profile.observed_source_kind.as_deref() == Some("proc_only");
+                        let catalog_supported = proc_only
+                            || equipped_match.is_some()
+                            || (matched_damage.is_some()
+                                && proc_catalog::is_known_proc(connection, &profile.spell_name)
+                                    .unwrap_or(false));
+                        // Pure DoT procs have no explicit damage line. A recent
+                        // matching weapon and an instant item-effect profile are
+                        // the minimum corroboration; stale gear is not evidence.
+                        let fresh_dot_weapon = equipped_match.is_some()
+                            && profile.instant_item_effect
+                            && profile.damage_kind == "dot"
+                            && profile.damage_per_tick.is_some()
+                            && profile.tick_count.is_some();
+                        let resolved_source = equipped_match.map(|value| value.item_name.clone());
                         self.pending_proc = Some(PendingProc {
                             source: source.to_owned(),
                             source_offset,
@@ -512,9 +555,9 @@ impl DotTracker {
                             damage_per_tick: profile.damage_per_tick,
                             tick_interval_seconds: profile.tick_interval_seconds,
                             tick_count: profile.tick_count,
-                            allow_observed_caster: profile.observed_source_kind.as_deref()
-                                == Some("proc_only")
-                                || is_root_entwinement_landing(body),
+                            allow_observed_caster: proc_only && !is_root_entwinement_landing(body),
+                            catalog_supported,
+                            fresh_dot_weapon,
                         });
                     }
                 }
@@ -544,7 +587,7 @@ impl DotTracker {
                     let matched_damage = preceding_non_melee.filter(|damage| {
                         damage.source == source
                             && damage.target_name.eq_ignore_ascii_case(&target)
-                            && happened_at >= damage.happened_at
+                            && happened_at == damage.happened_at
                     });
                     self.pending_proc = Some(PendingProc {
                         source: source.to_owned(),
@@ -559,6 +602,8 @@ impl DotTracker {
                         tick_interval_seconds: 6,
                         tick_count: None,
                         allow_observed_caster: false,
+                        catalog_supported: true,
+                        fresh_dot_weapon: false,
                     });
                 }
             }
@@ -752,6 +797,7 @@ fn unidentified_root_proc(body: &str) -> Option<(CombatSpellProfile, String)> {
             tick_count: None,
             tick_interval_seconds: 6,
             casting_time_seconds: None,
+            instant_item_effect: false,
             observed_source_kind: Some("proc_only".to_owned()),
             observed_source_name: None,
         },
@@ -1153,7 +1199,6 @@ fn record_proc_occurrence(
         .preceding_non_melee
         .as_ref()
         .map(|damage| damage.amount)
-        .or(pending.direct_damage)
         .unwrap_or(0);
     let direct_damage_at = pending
         .preceding_non_melee
@@ -1336,6 +1381,7 @@ mod tests {
             tick_count: Some(6),
             tick_interval_seconds: 6,
             casting_time_seconds: Some(3.0),
+            instant_item_effect: true,
             observed_source_kind: None,
             observed_source_name: None,
         }
@@ -1351,6 +1397,7 @@ mod tests {
             tick_count: None,
             tick_interval_seconds: 6,
             casting_time_seconds: Some(3.0),
+            instant_item_effect: false,
             observed_source_kind: None,
             observed_source_name: None,
         }
@@ -1366,6 +1413,7 @@ mod tests {
             tick_count: None,
             tick_interval_seconds: 6,
             casting_time_seconds: Some(3.0),
+            instant_item_effect: false,
             observed_source_kind: None,
             observed_source_name: None,
         }
@@ -1381,6 +1429,7 @@ mod tests {
             tick_count: None,
             tick_interval_seconds: 6,
             casting_time_seconds: None,
+            instant_item_effect: false,
             observed_source_kind: None,
             observed_source_name: None,
         }
@@ -1396,6 +1445,7 @@ mod tests {
             tick_count: None,
             tick_interval_seconds: 6,
             casting_time_seconds: Some(2.5),
+            instant_item_effect: false,
             observed_source_kind: Some("proc_only".into()),
             observed_source_name: None,
         }
@@ -1410,6 +1460,7 @@ mod tests {
             tick_count: Some(15),
             tick_interval_seconds: 6,
             casting_time_seconds: Some(0.0),
+            instant_item_effect: true,
             observed_source_kind: Some("item_click_only".into()),
             observed_source_name: Some("Spear of Fate".into()),
         }
@@ -1551,7 +1602,7 @@ mod tests {
     }
 
     #[test]
-    fn immediately_following_same_target_attack_attributes_a_proc() {
+    fn recent_matching_weapon_and_local_attack_attribute_a_pure_dot_proc() {
         use crate::infrastructure::database::Database;
         let directory = tempfile::tempdir().unwrap();
         let database = Database::open(directory.path().join("loot.db")).unwrap();
@@ -1570,6 +1621,7 @@ mod tests {
         };
         let connection = database.connect().unwrap();
 
+        connection.execute("INSERT INTO character_weapon_loadouts(character_name,captured_at,primary_weapon_name,source_file) VALUES('Asquatii','2026-09-06 10:50:00','Great Spear of Dawn','fixture')", []).unwrap();
         let landing =
             "[Sun Sep 06 10:53:03 2026] Hexbone skeleton staggers as the light of dawn washes over it.";
         tracker
@@ -1603,6 +1655,128 @@ mod tests {
             )
             .unwrap();
         assert_eq!(attribution, ("Asquatii".into(), "proc".into()));
+    }
+
+    #[test]
+    fn smaash_unlogged_landings_do_not_manufacture_proc_damage() {
+        use crate::infrastructure::database::Database;
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::open(directory.path().join("loot.db")).unwrap();
+        database.migrate().unwrap();
+        let catalog = SpellCatalog::open(directory.path().join("spells.db")).unwrap();
+        let connection = database.connect().unwrap();
+        connection.execute("INSERT INTO character_weapon_loadouts(character_name,captured_at,primary_weapon_name,source_file) VALUES('Smaash','2026-12-05 07:48:46','Blade of Carnage','fixture')", []).unwrap();
+
+        let mut hungry_earth = essence_tap_profile();
+        hungry_earth.spell_name = "Hungry Earth".into();
+        hungry_earth.cast_on_other = "Someone's feet sink into the ground.".into();
+        hungry_earth.direct_damage = Some(26);
+        let mut acid = essence_tap_profile();
+        acid.spell_name = "Torbas Acid Blast".into();
+        acid.cast_on_other = "Someone is blasted by a jet of acid.".into();
+        acid.direct_damage = Some(220);
+        let mut tracker = DotTracker::new(catalog);
+        tracker.profiles = [
+            hungry_earth,
+            acid,
+            essence_tap_profile(),
+            lifetap_profile(),
+            dawncall_profile(),
+        ]
+        .into_iter()
+        .filter_map(compile_profile)
+        .collect();
+        tracker.loaded_at = Some(Instant::now());
+        let lines = [
+            "[Tue Dec 22 14:26:05 2026] Greater plaguebone's feet sink into the ground.",
+            "[Tue Dec 22 14:26:05 2026] You try to slash greater plaguebone, but miss!",
+            "[Tue Dec 22 14:26:13 2026] Greater plaguebone is blasted by a jet of acid.",
+            "[Tue Dec 22 14:26:14 2026] You slash greater plaguebone for 74 points of damage.",
+            "[Tue Dec 22 14:26:21 2026] Greater plaguebone staggers.",
+            "[Tue Dec 22 14:26:22 2026] You try to slash greater plaguebone, but miss!",
+            "[Tue Dec 22 14:26:25 2026] Greater plaguebone staggers as the light of dawn washes over it.",
+            "[Tue Dec 22 14:26:25 2026] You slash greater plaguebone for 30 points of damage.",
+        ];
+        let mut offset = 0;
+        for line in lines {
+            let event = crate::domain::log_events::parse_log_event(line, "Smaash");
+            if let Some(LogEvent::Damage {
+                happened_at,
+                attacker_name,
+                mob_name,
+                attack,
+                amount,
+                damage_type,
+            }) = event.as_ref()
+            {
+                crate::application::runtime::record_damage_event(
+                    &connection,
+                    "smaash-fixture",
+                    offset,
+                    line,
+                    "Smaash",
+                    attacker_name,
+                    *happened_at,
+                    mob_name,
+                    attack,
+                    *amount,
+                    damage_type.as_str(),
+                )
+                .unwrap();
+            }
+            tracker
+                .process_line(
+                    &connection,
+                    "smaash-fixture",
+                    offset,
+                    line,
+                    "Smaash",
+                    event.as_ref(),
+                )
+                .unwrap();
+            offset += line.len() as i64 + 1;
+        }
+        for table in [
+            "proc_occurrences",
+            "dot_applications",
+            "damage_spell_summaries",
+        ] {
+            let count: i64 = connection
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(count, 0, "{table}");
+        }
+        let damage: (i64, i64) = connection
+            .query_row(
+                "SELECT SUM(damage),COUNT(*) FROM damage_events",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(damage, (104, 2));
+        let unknown: i64 = connection.query_row("SELECT COUNT(*) FROM combat_spell_activity WHERE caster_name='Unattributed' AND source_kind='unknown'", [], |row| row.get(0)).unwrap();
+        assert_eq!(unknown, 4);
+
+        // Even a globally valid proc mapping with stale matching equipment
+        // is insufficient for damage that the log never reports.
+        connection.execute("INSERT INTO character_weapon_loadouts(character_name,captured_at,primary_weapon_name,source_file) VALUES('Smaash','2026-12-22 13:00:00','Great Spear of Dawn','fixture')", []).unwrap();
+        for line in [
+            "[Tue Dec 22 14:26:30 2026] Greater plaguebone staggers as the light of dawn washes over it.",
+            "[Tue Dec 22 14:26:30 2026] You slash greater plaguebone for 30 points of damage.",
+        ] {
+            let event = crate::domain::log_events::parse_log_event(line, "Smaash");
+            tracker.process_line(&connection, "smaash-fixture", offset, line, "Smaash", event.as_ref()).unwrap();
+            offset += line.len() as i64 + 1;
+        }
+        assert_eq!(
+            connection
+                .query_row("SELECT COUNT(*) FROM dot_applications", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
     }
 
     #[test]
@@ -1812,6 +1986,7 @@ mod tests {
             tick_count: None,
             tick_interval_seconds: 6,
             casting_time_seconds: None,
+            instant_item_effect: true,
             observed_source_kind: Some("proc_only".into()),
             observed_source_name: Some("Divine Might".into()),
         };

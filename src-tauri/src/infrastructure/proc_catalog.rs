@@ -1,3 +1,4 @@
+use chrono::NaiveDateTime;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashSet;
 
@@ -79,11 +80,14 @@ pub fn resolve_item_spell(
     })
 }
 
-pub fn resolve_source(
+/// A catalog mapping is not equipment evidence. Only consider snapshots captured
+/// at or before the landing, never a later export or a globally unique item.
+pub fn resolve_equipped_source(
     connection: &Connection,
     character: &str,
     candidate_spells: &[String],
-) -> rusqlite::Result<Option<ProcSource>> {
+    at: NaiveDateTime,
+) -> rusqlite::Result<Option<(ProcSource, NaiveDateTime)>> {
     let candidates = candidate_spells
         .iter()
         .map(|name| name.to_ascii_lowercase())
@@ -94,27 +98,29 @@ pub fn resolve_source(
 
     let loadout = connection
         .query_row(
-            "SELECT primary_item_id,primary_weapon_name,secondary_item_id,secondary_weapon_name
+            "SELECT primary_item_id,primary_weapon_name,secondary_item_id,secondary_weapon_name,captured_at
              FROM character_weapon_loadouts
-             WHERE character_name=? COLLATE NOCASE
+             WHERE character_name=? COLLATE NOCASE AND captured_at<=?2
              ORDER BY captured_at DESC,id DESC LIMIT 1",
-            [character],
+            params![character, at.format("%Y-%m-%d %H:%M:%S").to_string()],
             |row| {
                 Ok((
                     row.get::<_, Option<i64>>(0)?,
                     row.get::<_, Option<String>>(1)?,
                     row.get::<_, Option<i64>>(2)?,
                     row.get::<_, Option<String>>(3)?,
+                    row.get::<_, String>(4)?,
                 ))
             },
         )
         .optional()?;
 
-    if let Some((primary_id, primary_name, secondary_id, secondary_name)) = loadout {
+    if let Some((primary_id, primary_name, secondary_id, secondary_name, captured_at)) = loadout {
         let mut statement = connection.prepare(
             "SELECT spell_name,item_name FROM item_proc_spells
              WHERE (item_id IS NOT NULL AND (item_id=?1 OR item_id=?2))
-                OR item_name=?3 COLLATE NOCASE OR item_name=?4 COLLATE NOCASE",
+                OR ((?1 IS NULL OR item_id IS NULL) AND item_name=?3 COLLATE NOCASE)
+                OR ((?2 IS NULL OR item_id IS NULL) AND item_name=?4 COLLATE NOCASE)",
         )?;
         let found = statement
             .query_map(
@@ -130,26 +136,11 @@ pub fn resolve_source(
             .filter(|source| candidates.contains(&source.spell_name.to_ascii_lowercase()))
             .collect::<Vec<_>>();
         if let [source] = found.as_slice() {
-            return Ok(Some(source.clone()));
-        }
-    }
-
-    if candidate_spells.len() == 1 {
-        let spell = &candidate_spells[0];
-        let mut statement = connection.prepare(
-            "SELECT spell_name,item_name FROM item_proc_spells
-             WHERE spell_name=? COLLATE NOCASE ORDER BY item_name COLLATE NOCASE",
-        )?;
-        let sources = statement
-            .query_map([spell], |row| {
-                Ok(ProcSource {
-                    spell_name: row.get(0)?,
-                    item_name: row.get(1)?,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        if let [source] = sources.as_slice() {
-            return Ok(Some(source.clone()));
+            if let Ok(captured_at) =
+                NaiveDateTime::parse_from_str(&captured_at, "%Y-%m-%d %H:%M:%S")
+            {
+                return Ok(Some((source.clone(), captured_at)));
+            }
         }
     }
     Ok(None)
@@ -211,18 +202,34 @@ mod tests {
                 [],
             )
             .unwrap();
-        let resolved = resolve_source(
+        let at = "2026-09-11T12:00:01".parse().unwrap();
+        let resolved = resolve_equipped_source(
             &connection,
             "Valryte",
             &["Frostbite".to_owned(), "One Hundred Blows".to_owned()],
+            at,
         )
         .unwrap();
         // Both equipped weapons are candidates, so ownership remains intentionally unresolved.
         assert_eq!(resolved, None);
-        let resolved = resolve_source(&connection, "Valryte", &["Frostbite".to_owned()])
-            .unwrap()
-            .unwrap();
+        let (resolved, _) =
+            resolve_equipped_source(&connection, "Valryte", &["Frostbite".to_owned()], at)
+                .unwrap()
+                .unwrap();
         assert_eq!(resolved.item_name, "Frostbringer");
         assert_eq!(resolved.spell_name, "Frostbite");
+        assert!(
+            resolve_equipped_source(&connection, "Valryte", &["Hungry Earth".into()], at)
+                .unwrap()
+                .is_none()
+        );
+        assert!(resolve_equipped_source(
+            &connection,
+            "Valryte",
+            &["Frostbite".into()],
+            "2026-09-11T11:59:59".parse().unwrap()
+        )
+        .unwrap()
+        .is_none());
     }
 }
