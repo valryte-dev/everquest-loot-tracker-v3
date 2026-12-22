@@ -421,7 +421,7 @@ mod windows {
                 "EverQuest could not be captured. Keep it visible and try again.".to_owned(),
             );
         }
-        for pixel in pixels.chunks_exact_mut(4) {
+        for pixel in pixels.as_chunks_mut::<4>().0 {
             pixel[3] = 255;
         }
         Ok(CapturedWindow {
