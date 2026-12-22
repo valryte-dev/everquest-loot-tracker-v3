@@ -33,6 +33,7 @@ function encounterSnapshotChanged(page:DamageEncounter|undefined,row:DamageEncou
    ||page.trackedSpells?.[0]?.id!==row.trackedSpells?.[0]?.id
    ||page.mobName!==row.mobName
    ||page.outcome!==row.outcome
+   ||Boolean(page.liveChartCached)!==Boolean(row.liveChartCached)
    ||page.weapons.length!==row.weapons.length
    ||row.weapons.some((weapon,index)=>weapon!==page.weapons[index])
    ||(page.damageTargets?.length||0)!==(row.damageTargets?.length||0)

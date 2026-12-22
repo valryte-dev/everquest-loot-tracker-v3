@@ -13,6 +13,7 @@ mod eq_time;
 mod experience_tracking;
 mod friends_sync;
 mod ingestion_metrics;
+mod live_combat_model;
 mod log_batch;
 mod log_source_evidence;
 mod log_source_identity;
@@ -82,6 +83,7 @@ pub struct AppState {
     tasks: system_tasks::TaskRegistry,
     restore_in_progress: AtomicBool,
     global_combat_cache: GlobalCombatCache,
+    live_combat_model: Arc<live_combat_model::LiveCombatModel>,
 }
 
 #[derive(Debug, Serialize)]
@@ -125,6 +127,7 @@ impl AppState {
             tasks,
             restore_in_progress: AtomicBool::new(false),
             global_combat_cache: Arc::new(Mutex::new(GlobalCombatCacheState::default())),
+            live_combat_model: Arc::new(live_combat_model::LiveCombatModel::from_environment()),
         })
     }
 
@@ -192,9 +195,12 @@ pub async fn ingestion_diagnostics(
 ) -> Result<ingestion_metrics::DiagnosticsSnapshot, String> {
     let database = state.database.clone();
     let path = state.database_path.clone();
-    tauri::async_runtime::spawn_blocking(move || ingestion_metrics::diagnostics(&database, &path))
-        .await
-        .map_err(|error| error.to_string())?
+    let model = state.live_combat_model.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        ingestion_metrics::diagnostics(&database, &path).map(|value| value.with_live_model(&model))
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -631,9 +637,16 @@ pub async fn damage_meter_snapshot(
     names: Vec<String>,
 ) -> Result<damage_meter::DamageMeterSnapshot, String> {
     let database = state.database.clone();
-    tauri::async_runtime::spawn_blocking(move || damage_meter::load(&database, id, names))
-        .await
-        .map_err(|error| error.to_string())?
+    let model = state.live_combat_model.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if model.enabled() {
+            damage_meter::load_with_model(&database, id, names, &model)
+        } else {
+            damage_meter::load(&database, id, names)
+        }
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 #[tauri::command]
 pub async fn damage_momentum_snapshot(
@@ -641,9 +654,16 @@ pub async fn damage_momentum_snapshot(
     id: i64,
 ) -> Result<Vec<damage_meter::MomentumDamageBucket>, String> {
     let database = state.database.clone();
-    tauri::async_runtime::spawn_blocking(move || damage_meter::load_momentum(&database, id))
-        .await
-        .map_err(|error| error.to_string())?
+    let model = state.live_combat_model.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if model.enabled() {
+            damage_meter::load_momentum_with_model(&database, id, &model)
+        } else {
+            damage_meter::load_momentum(&database, id)
+        }
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 #[tauri::command]
 pub async fn damage_proc_evidence(
@@ -732,6 +752,7 @@ pub async fn global_status_snapshot(
     let database = state.database.clone();
     let revision = Arc::clone(&state.revision);
     let cache = Arc::clone(&state.global_combat_cache);
+    let model = Arc::clone(&state.live_combat_model);
     let tasks = state.tasks.clone();
     let full_combat = full_combat.unwrap_or(true);
     // Multiple windows share this cache, but neither SQLite reads nor the
@@ -753,7 +774,20 @@ pub async fn global_status_snapshot(
         let mut status = match cache.entry.as_ref() {
             Some((cached_revision, captured_at, cached_full, cached))
                 if (!load_full || *cached_full)
-                    && (captured_at.elapsed() < Duration::from_millis(750)
+                    && (captured_at.elapsed()
+                        < Duration::from_millis(
+                            if load_full
+                                && cached["damageEncounters"].as_array().is_some_and(|rows| {
+                                    rows.iter().any(|row| {
+                                        row["liveChartCached"] == true && row["outcome"] == "active"
+                                    })
+                                })
+                            {
+                                400
+                            } else {
+                                750
+                            },
+                        )
                         || (*cached_revision == revision
                             && (captured_at.elapsed() < Duration::from_secs(1)
                                 || !live_dps_needs_decay(cached)))) =>
@@ -765,7 +799,11 @@ pub async fn global_status_snapshot(
                 }
             }
             _ => {
-                let fresh = data::global_combat_snapshot_mode(&database, load_full)?;
+                let fresh = if model.enabled() {
+                    data::global_combat_snapshot_with_model(&database, load_full, Some(&model))?
+                } else {
+                    data::global_combat_snapshot_mode(&database, load_full)?
+                };
                 let response = if !full_combat && load_full {
                     data::compact_combat_projection(&fresh)
                 } else {

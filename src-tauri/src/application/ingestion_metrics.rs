@@ -282,6 +282,17 @@ pub struct DiagnosticsSnapshot {
     backlog_bytes: Option<u64>,
     database_bytes: u64,
     wal_bytes: u64,
+    live_model: Option<super::live_combat_model::LiveModelStats>,
+}
+
+impl DiagnosticsSnapshot {
+    pub(super) fn with_live_model(
+        mut self,
+        model: &super::live_combat_model::LiveCombatModel,
+    ) -> Self {
+        self.live_model = model.enabled().then(|| model.stats());
+        self
+    }
 }
 
 pub(super) fn diagnostics(
@@ -348,6 +359,7 @@ pub(super) fn diagnostics(
         backlog_bytes,
         database_bytes: db_size,
         wal_bytes: wal_size,
+        live_model: None,
     })
 }
 

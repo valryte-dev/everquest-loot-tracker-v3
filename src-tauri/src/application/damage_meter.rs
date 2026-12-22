@@ -1,5 +1,6 @@
 //! Compact, encounter-scoped live meter read model. Historical detail continues
 //! to expose the original individual events and their evidence.
+use super::live_combat_model::LiveCombatModel;
 use crate::infrastructure::database::Database;
 use chrono::NaiveDateTime;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -13,9 +14,9 @@ const ROLLING_LOOKBACK: u64 = 149;
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MomentumDamageBucket {
-    happened_at: String,
-    group_damage: u64,
-    personal_damage: u64,
+    pub(super) happened_at: String,
+    pub(super) group_damage: u64,
+    pub(super) personal_damage: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -50,8 +51,44 @@ pub struct DamageMeterSnapshot {
 }
 
 pub fn load_momentum(database: &Database, id: i64) -> Result<Vec<MomentumDamageBucket>, String> {
+    load_momentum_inner(database, id, None)
+}
+
+pub(super) fn load_momentum_with_model(
+    database: &Database,
+    id: i64,
+    model: &LiveCombatModel,
+) -> Result<Vec<MomentumDamageBucket>, String> {
+    load_momentum_inner(database, id, Some(model))
+}
+
+fn load_momentum_inner(
+    database: &Database,
+    id: i64,
+    model: Option<&LiveCombatModel>,
+) -> Result<Vec<MomentumDamageBucket>, String> {
     let _chart_read = database.begin_chart_read();
-    let connection = database.connect().map_err(|error| error.to_string())?;
+    let mut connection = database.connect().map_err(|error| error.to_string())?;
+    let transaction = connection
+        .transaction()
+        .map_err(|error| error.to_string())?;
+    let result = match model.and_then(|model| {
+        model.momentum(&transaction, id).unwrap_or_else(|error| {
+            tracing::debug!(%error,"live momentum cache fallback");
+            None
+        })
+    }) {
+        Some(result) => result,
+        None => load_momentum_sql(&transaction, id)?,
+    };
+    transaction.commit().map_err(|error| error.to_string())?;
+    Ok(result)
+}
+
+fn load_momentum_sql(
+    connection: &Connection,
+    id: i64,
+) -> Result<Vec<MomentumDamageBucket>, String> {
     let mut statement = connection.prepare(
         "SELECT e.happened_at,SUM(e.damage),
                 SUM(CASE WHEN COALESCE(e.attacker_name,f.character_name,'Unknown')=f.character_name COLLATE NOCASE THEN e.damage ELSE 0 END)
@@ -72,13 +109,13 @@ pub fn load_momentum(database: &Database, id: i64) -> Result<Vec<MomentumDamageB
         .map_err(|error| error.to_string())
 }
 
-fn parse_log_time(value: &str) -> Result<NaiveDateTime, String> {
+pub(super) fn parse_log_time(value: &str) -> Result<NaiveDateTime, String> {
     NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S%.f")
         .or_else(|_| NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S%.f"))
         .map_err(|error| error.to_string())
 }
 
-fn relative_second(value: &str, start: NaiveDateTime) -> Result<u64, String> {
+pub(super) fn relative_second(value: &str, start: NaiveDateTime) -> Result<u64, String> {
     Ok(parse_log_time(value)?
         .signed_duration_since(start)
         .num_seconds()
@@ -159,6 +196,24 @@ pub fn load(
     id: i64,
     names: Vec<String>,
 ) -> Result<DamageMeterSnapshot, String> {
+    load_inner(database, id, names, None)
+}
+
+pub(super) fn load_with_model(
+    database: &Database,
+    id: i64,
+    names: Vec<String>,
+    model: &LiveCombatModel,
+) -> Result<DamageMeterSnapshot, String> {
+    load_inner(database, id, names, Some(model))
+}
+
+fn load_inner(
+    database: &Database,
+    id: i64,
+    names: Vec<String>,
+    model: Option<&LiveCombatModel>,
+) -> Result<DamageMeterSnapshot, String> {
     let _chart_read = database.begin_chart_read();
     if names.len() > 6 || names.iter().any(|name| name.is_empty() || name.len() > 256) {
         return Err("Choose at most six valid chart fighters".into());
@@ -188,35 +243,48 @@ pub fn load(
         .map_err(|error| error.to_string())?;
     let (cumulative, timeline) = if let Some((character, started, last)) = encounter {
         let start = parse_log_time(&started)?;
-        let mut buckets = BTreeMap::<u64, [u64; 6]>::new();
-        let mut statement = transaction
-            .prepare(FIGHTER_BUCKETS_SQL)
-            .map_err(|error| error.to_string())?;
-        for (index, name) in names.iter().enumerate() {
-            let mut rows = statement
-                .query(params![id, name])
-                .map_err(|error| error.to_string())?;
-            while let Some(row) = rows.next().map_err(|error| error.to_string())? {
-                let at: String = row.get(0).map_err(|error| error.to_string())?;
-                buckets.entry(relative_second(&at, start)?).or_default()[index] +=
-                    row.get::<_, u64>(1).map_err(|error| error.to_string())?;
-            }
-        }
-        // Retain the legacy NULL-attacker fallback without scanning all fighters.
-        if let Some(index) = names
-            .iter()
-            .position(|name| name.eq_ignore_ascii_case(&character))
-        {
+        let cached = model.and_then(|model| {
+            model
+                .meter_buckets(&transaction, id, &names)
+                .unwrap_or_else(|error| {
+                    tracing::debug!(%error,"live meter cache fallback");
+                    None
+                })
+        });
+        let buckets = if let Some(buckets) = cached {
+            buckets
+        } else {
+            let mut buckets = BTreeMap::<u64, [u64; 6]>::new();
             let mut statement = transaction
-                .prepare(LEGACY_BUCKETS_SQL)
+                .prepare(FIGHTER_BUCKETS_SQL)
                 .map_err(|error| error.to_string())?;
-            let mut rows = statement.query([id]).map_err(|error| error.to_string())?;
-            while let Some(row) = rows.next().map_err(|error| error.to_string())? {
-                let at: String = row.get(0).map_err(|error| error.to_string())?;
-                buckets.entry(relative_second(&at, start)?).or_default()[index] +=
-                    row.get::<_, u64>(1).map_err(|error| error.to_string())?;
+            for (index, name) in names.iter().enumerate() {
+                let mut rows = statement
+                    .query(params![id, name])
+                    .map_err(|error| error.to_string())?;
+                while let Some(row) = rows.next().map_err(|error| error.to_string())? {
+                    let at: String = row.get(0).map_err(|error| error.to_string())?;
+                    buckets.entry(relative_second(&at, start)?).or_default()[index] +=
+                        row.get::<_, u64>(1).map_err(|error| error.to_string())?;
+                }
             }
-        }
+            // Retain the legacy NULL-attacker fallback without scanning all fighters.
+            if let Some(index) = names
+                .iter()
+                .position(|name| name.eq_ignore_ascii_case(&character))
+            {
+                let mut statement = transaction
+                    .prepare(LEGACY_BUCKETS_SQL)
+                    .map_err(|error| error.to_string())?;
+                let mut rows = statement.query([id]).map_err(|error| error.to_string())?;
+                while let Some(row) = rows.next().map_err(|error| error.to_string())? {
+                    let at: String = row.get(0).map_err(|error| error.to_string())?;
+                    buckets.entry(relative_second(&at, start)?).or_default()[index] +=
+                        row.get::<_, u64>(1).map_err(|error| error.to_string())?;
+                }
+            }
+            buckets
+        };
         let last_second = relative_second(&last, start)?.max(
             buckets
                 .last_key_value()
@@ -269,6 +337,187 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::time::Instant;
+
+    #[test]
+    fn incremental_live_model_matches_sql_through_append_correction_and_rollback() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::open(directory.path().join("loot.db")).unwrap();
+        database.migrate().unwrap();
+        let id = seed_raid(&database, 40, 2_000);
+        let mut connection = database.connect().unwrap();
+        connection
+            .execute(
+                "UPDATE damage_encounters SET outcome='active' WHERE id=?",
+                [id],
+            )
+            .unwrap();
+        let model = LiveCombatModel::new(true);
+        let names = vec![
+            "Fighter000".to_owned(),
+            "fighter001".to_owned(),
+            "Fighter199".to_owned(),
+        ];
+        let compare = || {
+            assert_eq!(
+                serde_json::to_value(load(&database, id, names.clone()).unwrap()).unwrap(),
+                serde_json::to_value(
+                    load_with_model(&database, id, names.clone(), &model).unwrap()
+                )
+                .unwrap()
+            );
+            assert_eq!(
+                serde_json::to_value(load_momentum(&database, id).unwrap()).unwrap(),
+                serde_json::to_value(load_momentum_with_model(&database, id, &model).unwrap())
+                    .unwrap()
+            );
+        };
+        compare();
+        assert_eq!(model.stats().served, 2);
+        assert_eq!(model.stats().seeded, 1);
+        // A normal append and a late inferred DoT share the same committed
+        // raw-event dataset. The model handles both without a new seed.
+        connection.execute_batch(&format!(
+            "INSERT INTO damage_events(encounter_id,happened_at,damage_type,attack_kind,damage,raw_line,source_file,source_offset,attacker_name)
+            VALUES({id},'2026-09-05 10:00:40','melee','crush',90,'fixture','append',1,'Fighter001'),
+            ({id},'2026-09-05 10:00:38','spell','Dawncall',125,'fixture','dot://append',2,'Fighter000');
+            UPDATE damage_encounters SET last_damage_at='2026-09-05 10:00:40' WHERE id={id};"
+        )).unwrap();
+        compare();
+        assert_eq!(model.stats().seeded, 1);
+        assert_eq!(model.stats().served, 4);
+        let revision = |connection: &Connection| {
+            connection
+                .query_row(
+                    "SELECT revision FROM live_chart_revisions WHERE encounter_id=?",
+                    [id],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap()
+        };
+        let previous = revision(&connection);
+        // A timestamp correction leaves total/count unchanged. Only the
+        // transactional revision protects the cached time series here.
+        connection.execute("UPDATE damage_events SET happened_at='2026-09-05 10:00:39' WHERE source_file='dot://append'",[]).unwrap();
+        assert!(revision(&connection) > previous);
+        compare();
+        assert_eq!(model.stats().seeded, 2);
+        let before_rollback = revision(&connection);
+        {
+            let tx = connection.transaction().unwrap();
+            tx.execute("UPDATE damage_events SET happened_at='2026-09-05 10:00:38' WHERE source_file='dot://append'",[]).unwrap();
+            tx.rollback().unwrap();
+        }
+        assert_eq!(revision(&connection), before_rollback);
+        compare();
+        assert_eq!(model.stats().seeded, 2);
+        // An inconsistent summary must fail closed to raw SQL, not show
+        // a plausible but incomplete projection.
+        connection
+            .execute("DELETE FROM damage_events WHERE source_file='append'", [])
+            .unwrap();
+        let prior_fallback = model.stats().fallback;
+        compare();
+        assert_eq!(model.stats().fallback, prior_fallback + 2);
+        connection
+            .execute(
+                "UPDATE damage_encounters SET outcome='slain' WHERE id=?",
+                [id],
+            )
+            .unwrap();
+        compare();
+        assert_eq!(model.stats().fallback, prior_fallback + 4);
+    }
+
+    #[test]
+    fn cached_chart_catches_up_in_bounded_steps_after_viewer_pause() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::open(directory.path().join("loot.db")).unwrap();
+        database.migrate().unwrap();
+        let id = seed_raid(&database, 2, 0);
+        let connection = database.connect().unwrap();
+        connection
+            .execute(
+                "UPDATE damage_encounters SET outcome='active' WHERE id=?",
+                [id],
+            )
+            .unwrap();
+        let model = LiveCombatModel::new(true);
+        let names = vec!["Fighter000".to_owned()];
+        let _ = load_with_model(&database, id, names.clone(), &model).unwrap();
+        connection.execute("INSERT INTO damage_events(id,encounter_id,happened_at,damage_type,attack_kind,damage,raw_line,source_file,source_offset,attacker_name) VALUES(100000,?,'2026-09-05 10:00:02','melee','crush',100,'fixture','fixture',900000,'Fighter000')",[id]).unwrap();
+        let expected = serde_json::to_value(load(&database, id, names.clone()).unwrap()).unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                serde_json::to_value(
+                    load_with_model(&database, id, names.clone(), &model).unwrap()
+                )
+                .unwrap(),
+                expected
+            );
+        }
+        assert_eq!(model.stats().seeded, 1);
+        assert_eq!(model.stats().fallback, 1);
+        assert_eq!(model.stats().served, 2);
+    }
+
+    #[test]
+    fn cached_charts_follow_real_target_correction_and_merge() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::open(directory.path().join("loot.db")).unwrap();
+        database.migrate().unwrap();
+        let id = seed_raid(&database, 12, 0);
+        let mut connection = database.connect().unwrap();
+        connection
+            .execute(
+                "UPDATE damage_encounters SET outcome='active' WHERE id=?",
+                [id],
+            )
+            .unwrap();
+        connection.execute("INSERT INTO damage_encounters(character_name,mob_name,started_at,last_damage_at,source_file,first_source_offset,last_source_offset,outcome) VALUES('Fighter000','Fighter001','2026-09-05 10:00:00','2026-09-05 10:00:11','fixture',900000,900001,'active')",[]).unwrap();
+        let other = connection.last_insert_rowid();
+        connection.execute("INSERT INTO damage_events(encounter_id,happened_at,damage_type,attack_kind,damage,raw_line,source_file,source_offset,attacker_name) VALUES(?,'2026-09-05 10:00:11','melee','crush',100,'fixture','fixture',900001,'Fighter000')",[other]).unwrap();
+        let model = LiveCombatModel::new(true);
+        let names = vec![
+            "Fighter000".into(),
+            "Fighter001".into(),
+            "Fighter199".into(),
+        ];
+        for fight in [id, other] {
+            let _ = load_with_model(&database, fight, names.clone(), &model).unwrap();
+        }
+        assert_eq!(model.stats().served, 2);
+        let corrected = super::super::combat_metrics::correct_encounter_target(
+            &mut connection,
+            id,
+            "Fighter001",
+        )
+        .unwrap();
+        assert_eq!(corrected, other);
+        let actual = serde_json::to_value(
+            load_with_model(&database, corrected, names.clone(), &model).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            actual,
+            serde_json::to_value(load(&database, corrected, names.clone()).unwrap()).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(load_momentum_with_model(&database, corrected, &model).unwrap())
+                .unwrap(),
+            serde_json::to_value(load_momentum(&database, corrected).unwrap()).unwrap()
+        );
+        assert!(actual["cumulative"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|point| point["totals"]["Fighter001"] == 0));
+        assert!(model.stats().seeded >= 3);
+        assert_eq!(
+            serde_json::to_value(load_with_model(&database, id, names.clone(), &model).unwrap())
+                .unwrap(),
+            serde_json::to_value(load(&database, id, names).unwrap()).unwrap()
+        );
+    }
 
     fn seed_raid(database: &Database, seconds: u64, burst_hits: u64) -> i64 {
         let mut db = database.connect().unwrap();
@@ -467,7 +716,7 @@ mod tests {
             .unwrap();
         db.execute_batch("DROP INDEX idx_damage_events_meter_direct_spell; DELETE FROM schema_migrations WHERE version>=65;").unwrap();
         drop(db);
-        assert_eq!(database.migrate().unwrap(), 67);
+        assert_eq!(database.migrate().unwrap(), 68);
         let db = database.connect().unwrap();
         assert_eq!(
             db.query_row("SELECT COUNT(*) FROM damage_events", [], |row| row

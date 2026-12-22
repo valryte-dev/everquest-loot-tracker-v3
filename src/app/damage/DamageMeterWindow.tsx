@@ -71,7 +71,7 @@ export function DamageMeterWindow({focusCurrent=false}:{focusCurrent?:boolean}){
  const[onTop,setOnTop]=useState(true),[retainedFightId,setRetainedFightId]=useState<number>();
  const[popoutView,setPopoutView]=useState<DamagePopoutView>(()=>focusCurrent?currentFightView():"full");
  const[activity,setActivity]=useState<Map<number,Activity>>(()=>new Map());
- const refreshing=useRef(false),refreshQueued=useRef(false),refreshTimer=useRef<number|undefined>(undefined);
+ const refreshing=useRef(false),refreshQueued=useRef(false),refreshTimer=useRef<number|undefined>(undefined),fastSummary=useRef(false);
  const refresh=useCallback(async()=>{
   refreshQueued.current=true;
   if(refreshing.current)return;
@@ -80,6 +80,7 @@ export function DamageMeterWindow({focusCurrent=false}:{focusCurrent?:boolean}){
    while(refreshQueued.current){
     refreshQueued.current=false;
     const next=await getGlobalStatus();
+    fastSummary.current=next.damageEncounters.some(row=>row.outcome==="active"&&row.liveChartCached);
     const current=Date.now();
     setData(next);
     setActivity(previous=>{
@@ -105,7 +106,7 @@ export function DamageMeterWindow({focusCurrent=false}:{focusCurrent?:boolean}){
   const clock=window.setInterval(()=>setNow(Date.now()),1000);
   const fallback=window.setInterval(()=>void refresh(),10000);
   let stopLive:(()=>void)|undefined,stopData:(()=>void)|undefined;
-  const schedule=()=>{if(refreshTimer.current!==undefined)return;refreshTimer.current=window.setTimeout(()=>{refreshTimer.current=undefined;void refresh()},LIVE_REFRESH_DEBOUNCE_MS)};
+  const schedule=()=>{if(refreshTimer.current!==undefined)return;refreshTimer.current=window.setTimeout(()=>{refreshTimer.current=undefined;void refresh()},fastSummary.current?250:LIVE_REFRESH_DEBOUNCE_MS)};
   if(isDesktop()){
    void listen<string[]>("live-log-changed",event=>{if(event.payload.includes("damage")||event.payload.includes("shell"))schedule()}).then(unlisten=>stopLive=unlisten);
    void listen<string>("data-changed",event=>{if(event.payload==="damage.summary"||event.payload==="damage.dot-tick"||event.payload.startsWith("damageTracker."))schedule()}).then(unlisten=>stopData=unlisten);
@@ -149,7 +150,7 @@ export function DamageMeterPanel({row,now,embedded=false,ultraCompact=false}:{ro
  const duration=Math.max(1,Math.floor((encounterEnd-stamp(row.startedAt))/1000));
  const players=rankMeterPlayers(row.players,row.totalDamage,encounterEnd);
  const names=players.slice(0,6).map(player=>player.name);
- const meter=useLiveEncounterQuery(row.id,[row.hitCount,row.totalDamage,row.spellDamage,row.lastDamageAt,row.procCount||0,row.outcome,names.join("|")].join(":"),!ultraCompact,row.players.length>=40||row.hitCount>=2000?750:500,async id=>({...(await getDamageMeterSnapshot(id,names)),names}),row.outcome==="active");
+ const meter=useLiveEncounterQuery(row.id,[row.hitCount,row.totalDamage,row.spellDamage,row.lastDamageAt,row.procCount||0,row.outcome,names.join("|")].join(":"),!ultraCompact,row.outcome==="active"&&row.liveChartCached?250:row.players.length>=40||row.hitCount>=2000?750:500,async id=>({...(await getDamageMeterSnapshot(id,names)),names}),row.outcome==="active");
  const incomingTargets=rankIncomingTargets(row.damageTargets||[]);
  const shares=new Map(previousShares.current);
  const effectsByPlayer=useMemo(()=>{const grouped=groupPlayerSpellMetrics(row.spellMetrics||[]),totals=summarizeMeterPlayerEffects(row,meter?.directSpells||[],grouped);return new Map(row.players.map(player=>{

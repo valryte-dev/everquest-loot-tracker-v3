@@ -263,7 +263,7 @@ function ActiveDotsPanel({row,now}:{row:DamageEncounter;now:number}){
 }
 
 function LiveTelemetry({row,duration}:{row:DamageEncounter;duration:number}){
- const events=useLiveEncounterQuery(row.id,`${row.hitCount}:${row.totalDamage}:${row.lastDamageAt}:${row.outcome}`,true,row.players.length>=40?500:250,getDamageMomentumSnapshot,row.outcome==="active")||[];
+ const events=useLiveEncounterQuery(row.id,`${row.hitCount}:${row.totalDamage}:${row.lastDamageAt}:${row.outcome}`,true,row.outcome==="active"&&row.liveChartCached?250:row.players.length>=40?500:250,getDamageMomentumSnapshot,row.outcome==="active")||[];
  const chartDuration=Math.max(duration,Math.ceil((time(events.at(-1)?.happenedAt||row.startedAt)-time(row.startedAt))/1000));
  const series=useMemo(()=>buildLiveDpsSeries(events,row.character,row.startedAt,chartDuration),[events,row.character,row.startedAt,chartDuration]);
  const bursts=useMemo(()=>buildDamageBurstSeries(events,row.character,row.startedAt,chartDuration),[events,row.character,row.startedAt,chartDuration]);

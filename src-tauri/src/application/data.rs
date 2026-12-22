@@ -11,6 +11,7 @@ use std::{
 use super::{
     combat_metrics::{self, EncounterSpellMetrics},
     eq_time,
+    live_combat_model::LiveCombatModel,
 };
 
 use crate::{
@@ -926,6 +927,14 @@ pub fn global_combat_snapshot_mode(
     database: &Database,
     full_combat: bool,
 ) -> Result<Value, String> {
+    global_combat_snapshot_with_model(database, full_combat, None)
+}
+
+pub(super) fn global_combat_snapshot_with_model(
+    database: &Database,
+    full_combat: bool,
+    model: Option<&LiveCombatModel>,
+) -> Result<Value, String> {
     // Full fight surfaces include the primary DPS/total-damage bars; grant
     // them the same priority as the focused graphs. The compact workspace
     // strip is not a reason to slow the ingestion writer.
@@ -990,14 +999,7 @@ pub fn global_combat_snapshot_mode(
          )
          SELECT e.id,e.character_name,e.mob_name,e.started_at,e.ended_at,e.last_damage_at,
                 e.total_damage,e.melee_damage,e.spell_damage,e.hit_count,e.max_hit,e.outcome,e.source_file,
-                (SELECT GROUP_CONCAT(name,char(31)) FROM (
-                    SELECT DISTINCT CASE slot WHEN 0 THEN w.primary_weapon_name ELSE w.secondary_weapon_name END AS name
-                    FROM (SELECT DISTINCT weapon_loadout_id FROM damage_events WHERE encounter_id=e.id AND weapon_loadout_id IS NOT NULL) l
-                    JOIN character_weapon_loadouts w ON w.id=l.weapon_loadout_id
-                    CROSS JOIN (SELECT 0 AS slot UNION ALL SELECT 1)
-                    WHERE COALESCE(CASE slot WHEN 0 THEN w.primary_weapon_name ELSE w.secondary_weapon_name END,'')<>''
-                    ORDER BY name
-                )),
+                NULL,
                 CASE WHEN EXISTS(SELECT 1 FROM damage_participant_summaries WHERE encounter_id=e.id) THEN
                     (SELECT json_group_array(json_object('name',attacker_name,'totalDamage',total_damage,'hitCount',hit_count,'firstDamageAt',first_damage_at,'lastDamageAt',last_damage_at))
                      FROM (SELECT attacker_name,total_damage,hit_count,first_damage_at,last_damage_at
@@ -1044,10 +1046,44 @@ pub fn global_combat_snapshot_mode(
     // The cross-page fight strip uses only encounter totals, participant
     // clocks, weapons and incoming damage. It must not rescan the recent DPS
     // window or load spell/CH detail when no combat surface requested them.
+    let cutoff: String = connection
+        .query_row(
+            "SELECT datetime('now','localtime','-12 seconds')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(err)?;
+    let mut cached_recent = HashMap::new();
+    for encounter in &mut encounters {
+        let id = encounter["id"].as_i64().unwrap_or_default();
+        let projection = model.filter(|model| model.enabled()).and_then(|model| {
+            model
+                .global_projection(&connection, id, &cutoff, full_combat)
+                .unwrap_or_else(|error| {
+                    tracing::debug!(%error,"live summary cache fallback");
+                    None
+                })
+        });
+        let loadouts = projection
+            .as_ref()
+            .map(|projection| projection.loadouts.as_slice());
+        // Scheduling hint only: clients may use the faster cadence while
+        // this active encounter is served by its bounded committed cache.
+        encounter["liveChartCached"] = json!(projection.is_some());
+        encounter["weapons"] = json!(load_encounter_weapons(&connection, id, loadouts)?);
+        if let Some(recent) = projection.and_then(|projection| projection.recent) {
+            cached_recent.insert(id, recent);
+        }
+    }
     if full_combat {
         attach_active_dots(&connection, &mut encounters)?;
         attach_spell_metrics(&connection, &mut encounters)?;
-        attach_recent_damage(&connection, &mut encounters)?;
+        attach_recent_damage_with_cache(
+            &connection,
+            &mut encounters,
+            cached_recent,
+            Some(&cutoff),
+        )?;
         attach_tracked_spells(&connection, &mut encounters)?;
     }
     let cleric_heal_calls = query_values_if(
@@ -1530,11 +1566,54 @@ fn attach_recent_damage(
     connection: &rusqlite::Connection,
     encounters: &mut [Value],
 ) -> Result<(), String> {
+    attach_recent_damage_with_cache(connection, encounters, HashMap::new(), None)
+}
+
+fn load_encounter_weapons(
+    connection: &rusqlite::Connection,
+    id: i64,
+    loadouts: Option<&[i64]>,
+) -> Result<Vec<String>, String> {
+    let source = if loadouts.is_some() {
+        "SELECT value AS weapon_loadout_id FROM json_each(?1)"
+    } else {
+        "SELECT DISTINCT weapon_loadout_id FROM damage_events WHERE encounter_id=?1 AND weapon_loadout_id IS NOT NULL"
+    };
+    // Both paths use the existing name ordering and exact distinct semantics.
+    let sql = format!("SELECT GROUP_CONCAT(name,char(31)) FROM (
+        SELECT DISTINCT CASE slot WHEN 0 THEN w.primary_weapon_name ELSE w.secondary_weapon_name END AS name
+        FROM ({source}) l JOIN character_weapon_loadouts w ON w.id=l.weapon_loadout_id
+        CROSS JOIN (SELECT 0 AS slot UNION ALL SELECT 1)
+        WHERE COALESCE(CASE slot WHEN 0 THEN w.primary_weapon_name ELSE w.secondary_weapon_name END,'')<>'' ORDER BY name)");
+    let value: Option<String> = if let Some(loadouts) = loadouts {
+        connection.query_row(
+            &sql,
+            [serde_json::to_string(loadouts).map_err(|error| error.to_string())?],
+            |row| row.get(0),
+        )
+    } else {
+        connection.query_row(&sql, [id], |row| row.get(0))
+    }
+    .map_err(err)?;
+    Ok(names(value))
+}
+
+fn attach_recent_damage_with_cache(
+    connection: &rusqlite::Connection,
+    encounters: &mut [Value],
+    mut recent: HashMap<i64, HashMap<String, u64>>,
+    cutoff: Option<&str>,
+) -> Result<(), String> {
     let ids = encounters
         .iter()
         .filter_map(|encounter| encounter.get("id").and_then(Value::as_i64))
+        .filter(|id| !recent.contains_key(id))
         .collect::<Vec<_>>();
-    let mut recent = combat_metrics::load_recent_damage_for_encounters(connection, &ids)?;
+    recent.extend(if let Some(cutoff) = cutoff {
+        combat_metrics::load_recent_damage_for_encounters_at(connection, &ids, cutoff)?
+    } else {
+        combat_metrics::load_recent_damage_for_encounters(connection, &ids)?
+    });
     for encounter in encounters {
         let id = encounter
             .get("id")
@@ -3854,6 +3933,44 @@ mod tests {
         assert_eq!(complete["damageEncounters"].as_array().unwrap().len(), 1);
     }
     #[test]
+    fn cached_global_recent_damage_matches_sql_and_uses_legacy_fallback() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::open(directory.path().join("loot.db")).unwrap();
+        database.migrate().unwrap();
+        let connection = database.connect().unwrap();
+        connection.execute_batch("INSERT INTO damage_encounters(id,character_name,mob_name,started_at,last_damage_at,outcome,source_file,first_source_offset,last_source_offset)
+            VALUES(1,'Test','Target',datetime('now','localtime','-120 seconds'),datetime('now','localtime'),'active','fixture',1,4);
+            INSERT INTO damage_events(encounter_id,happened_at,damage_type,attack_kind,damage,raw_line,source_file,source_offset,attacker_name) VALUES
+            (1,datetime('now','localtime','-100 seconds'),'melee','hit',100,'fixture','fixture',1,'Test'),
+            (1,datetime('now','localtime'),'melee','hit',20,'fixture','fixture',2,'Test'),
+            (1,datetime('now','localtime'),'melee','hit',30,'fixture','fixture',3,'TEST'),
+            (1,datetime('now','localtime'),'melee','hit',40,'fixture','fixture',4,'Friend');").unwrap();
+        let model = super::LiveCombatModel::new(true);
+        let compare = || {
+            let uncached = global_combat_snapshot(&database).unwrap();
+            let mut cached =
+                super::global_combat_snapshot_with_model(&database, true, Some(&model)).unwrap();
+            assert_eq!(cached["damageEncounters"][0]["liveChartCached"], true);
+            cached["damageEncounters"][0]["liveChartCached"] = json!(false);
+            assert_eq!(uncached["damageEncounters"], cached["damageEncounters"]);
+            cached
+        };
+        let status = compare();
+        let players = status["damageEncounters"][0]["players"].as_array().unwrap();
+        assert_eq!(players[0]["recentDamage12"], 50);
+        assert_eq!(players[1]["recentDamage12"], 40);
+        assert_eq!(model.stats().served, 1);
+        connection
+            .execute(
+                "UPDATE damage_events SET happened_at=happened_at||'.500' WHERE source_offset=4",
+                [],
+            )
+            .unwrap();
+        compare();
+        assert_eq!(model.stats().seeded, 2);
+    }
+
+    #[test]
     fn global_combat_snapshot_returns_active_encounters_without_utc_age_filtering() {
         let directory = tempfile::tempdir().unwrap();
         let database = Database::open(directory.path().join("loot.db")).unwrap();
@@ -3881,6 +3998,35 @@ mod tests {
         drop(connection);
 
         let status = global_combat_snapshot(&database).unwrap();
+        let model = super::LiveCombatModel::new(true);
+        let mut cached =
+            super::global_combat_snapshot_with_model(&database, true, Some(&model)).unwrap();
+        assert_eq!(cached["damageEncounters"][0]["liveChartCached"], true);
+        cached["damageEncounters"][0]["liveChartCached"] = json!(false);
+        assert_eq!(cached["damageEncounters"], status["damageEncounters"]);
+        assert_eq!(model.stats().served, 1);
+        // A loadout-only correction changes neither hit count nor damage.
+        let connection = database.connect().unwrap();
+        connection
+            .execute(
+                "UPDATE damage_events SET weapon_loadout_id=1 WHERE weapon_loadout_id=2",
+                [],
+            )
+            .unwrap();
+        let corrected =
+            super::global_combat_snapshot_with_model(&database, true, Some(&model)).unwrap();
+        assert_eq!(
+            corrected["damageEncounters"][0]["weapons"],
+            json!(["Alpha Blade", "Beta Shield"])
+        );
+        assert_eq!(model.stats().seeded, 2);
+        connection
+            .execute(
+                "UPDATE damage_events SET weapon_loadout_id=2 WHERE source_offset=2",
+                [],
+            )
+            .unwrap();
+        drop(connection);
         assert_eq!(status["damageEncounters"].as_array().unwrap().len(), 1);
         assert_eq!(status["damageEncounters"][0]["mobName"], "a test mob");
         assert_eq!(status["preferredTargetCharacter"], "Test");

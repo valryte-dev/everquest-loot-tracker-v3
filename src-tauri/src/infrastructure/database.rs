@@ -111,6 +111,8 @@ const LOG_SOURCE_IDENTITY_MODE_MIGRATION: &str =
     include_str!("../migrations/066_log_source_identity_mode.sql");
 const COMBAT_SUPPRESSION_RANGE_LOOKUP_MIGRATION: &str =
     include_str!("../migrations/067_combat_suppression_range_lookup.sql");
+const LIVE_CHART_REVISION_MIGRATION: &str =
+    include_str!("../migrations/068_live_chart_revision.sql");
 
 #[derive(Debug, Error)]
 pub enum DatabaseError {
@@ -543,6 +545,9 @@ impl Database {
         if schema_version < 67 {
             transaction.execute_batch(COMBAT_SUPPRESSION_RANGE_LOOKUP_MIGRATION)?;
         }
+        if schema_version < 68 {
+            transaction.execute_batch(LIVE_CHART_REVISION_MIGRATION)?;
+        }
         super::proc_catalog::reconcile(&transaction)?;
         super::quest_catalog::reconcile(&transaction)?;
         super::spell_research_catalog::reconcile(&transaction)?;
@@ -565,7 +570,7 @@ mod tests {
         let path = directory.path().join("loot.db");
         let database = Database::open(&path).unwrap();
         assert_eq!(database.source_mode(), LogSourceMode::Legacy);
-        assert_eq!(database.migrate().unwrap(), 67);
+        assert_eq!(database.migrate().unwrap(), 68);
         let connection = database.connect().unwrap();
         assert_eq!(
             Database::read_source_mode(&connection).unwrap(),
@@ -575,7 +580,7 @@ mod tests {
         // additive migration creates the default without altering history.
         connection.execute_batch("DROP TABLE log_source_identity_mode; DELETE FROM schema_migrations WHERE version>=66;").unwrap();
         drop(connection);
-        assert_eq!(database.migrate().unwrap(), 67);
+        assert_eq!(database.migrate().unwrap(), 68);
         let connection = database.connect().unwrap();
         assert_eq!(
             Database::read_source_mode(&connection).unwrap(),
@@ -594,7 +599,7 @@ mod tests {
         drop(database);
         let reopened = Database::open(&path).unwrap();
         assert_eq!(reopened.source_mode(), LogSourceMode::Canonical);
-        assert_eq!(reopened.migrate().unwrap(), 67);
+        assert_eq!(reopened.migrate().unwrap(), 68);
         assert_eq!(
             Database::read_source_mode(&reopened.connect().unwrap()).unwrap(),
             LogSourceMode::Canonical
@@ -636,7 +641,7 @@ mod tests {
     fn live_combat_lookup_uses_the_partial_active_encounter_index() {
         let directory = tempfile::tempdir().unwrap();
         let database = Database::open(directory.path().join("loot-tracker.db")).unwrap();
-        assert_eq!(database.migrate().unwrap(), 67);
+        assert_eq!(database.migrate().unwrap(), 68);
         let connection = database.connect().unwrap();
         let plan = connection
             .prepare(
@@ -664,7 +669,7 @@ mod tests {
     fn live_spell_attribution_uses_the_large_database_index() {
         let directory = tempfile::tempdir().unwrap();
         let database = Database::open(directory.path().join("loot-tracker.db")).unwrap();
-        assert_eq!(database.migrate().unwrap(), 67);
+        assert_eq!(database.migrate().unwrap(), 68);
         let connection = database.connect().unwrap();
         let plan = connection
             .prepare(
@@ -716,8 +721,8 @@ mod tests {
         };
         assert!(plan(&connection).contains("SCAN proc_occurrences"));
         drop(connection);
-        assert_eq!(database.migrate().unwrap(), 67);
-        assert_eq!(database.migrate().unwrap(), 67);
+        assert_eq!(database.migrate().unwrap(), 68);
+        assert_eq!(database.migrate().unwrap(), 68);
         let connection = database.connect().unwrap();
         assert!(plan(&connection).contains("idx_proc_occurrences_dot_application"));
         assert_eq!(
@@ -760,8 +765,8 @@ mod tests {
         };
         assert!(plan(&connection).contains("sqlite_autoindex_dot_applications_1"));
         drop(connection);
-        assert_eq!(database.migrate().unwrap(), 67);
-        assert_eq!(database.migrate().unwrap(), 67);
+        assert_eq!(database.migrate().unwrap(), 68);
+        assert_eq!(database.migrate().unwrap(), 68);
         let connection = database.connect().unwrap();
         assert!(plan(&connection).contains("idx_dot_applications_live_target"));
         assert_eq!(
@@ -817,8 +822,8 @@ mod tests {
         }
         drop(copy_connection);
         let copy = Database::open(&copy_path).unwrap();
-        assert_eq!(copy.migrate().unwrap(), 67);
-        assert_eq!(copy.migrate().unwrap(), 67);
+        assert_eq!(copy.migrate().unwrap(), 68);
+        assert_eq!(copy.migrate().unwrap(), 68);
         let connection = copy.connect().unwrap();
         assert_eq!(
             connection
@@ -896,8 +901,8 @@ mod tests {
     fn migration_is_additive_and_repeatable() {
         let directory = tempfile::tempdir().unwrap();
         let database = Database::open(directory.path().join("loot-tracker.db")).unwrap();
-        assert_eq!(database.migrate().unwrap(), 67);
-        assert_eq!(database.migrate().unwrap(), 67);
+        assert_eq!(database.migrate().unwrap(), 68);
+        assert_eq!(database.migrate().unwrap(), 68);
         let connection = database.connect().unwrap();
         for table in [
             "proc_occurrences",
@@ -908,6 +913,7 @@ mod tests {
             "quest_catalog_components",
             "spell_research_components",
             "damage_attack_type_summaries",
+            "live_chart_revisions",
             "experience_gain_events",
             "experience_observations",
             "experience_calibrations",
@@ -930,10 +936,71 @@ mod tests {
     }
 
     #[test]
+    fn live_chart_revision_migration_is_sparse_and_preserves_existing_damage() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::open(directory.path().join("loot-tracker.db")).unwrap();
+        database.migrate().unwrap();
+        {
+            let connection = database.connect().unwrap();
+            // Recreate the exact schema-67 absence in a disposable database.
+            connection.execute_batch("DROP TRIGGER trg_live_chart_event_update;
+                DROP TRIGGER trg_live_chart_event_delete;
+                DROP TRIGGER trg_live_chart_encounter_reopen;
+                DROP TABLE live_chart_revisions;
+                DELETE FROM schema_migrations WHERE version=68;
+                INSERT INTO damage_encounters(id,character_name,mob_name,started_at,last_damage_at,source_file,first_source_offset,last_source_offset,outcome) VALUES(1,'Test','Target','2026-01-01 00:00:00','2026-01-01 00:00:01','fixture',1,1,'active');
+                INSERT INTO damage_events(encounter_id,happened_at,damage_type,attack_kind,damage,raw_line,source_file,source_offset,attacker_name) VALUES(1,'2026-01-01 00:00:01','melee','hit',25,'fixture','fixture',1,'Test');").unwrap();
+        }
+        assert_eq!(database.migrate().unwrap(), 68);
+        assert_eq!(database.migrate().unwrap(), 68);
+        let connection = database.connect().unwrap();
+        let scalar = |sql| {
+            connection
+                .query_row(sql, [], |row| row.get::<_, i64>(0))
+                .unwrap()
+        };
+        assert_eq!(scalar("SELECT SUM(damage) FROM damage_events"), 25);
+        assert_eq!(scalar("SELECT COUNT(*) FROM live_chart_revisions"), 0);
+        connection
+            .execute(
+                "UPDATE damage_events SET happened_at='2026-01-01 00:00:02'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            scalar("SELECT revision FROM live_chart_revisions WHERE encounter_id=1"),
+            1
+        );
+        connection
+            .execute(
+                "UPDATE damage_encounters SET outcome='slain' WHERE id=1",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute("UPDATE damage_events SET damage=30", [])
+            .unwrap();
+        assert_eq!(
+            scalar("SELECT revision FROM live_chart_revisions WHERE encounter_id=1"),
+            1
+        );
+        connection
+            .execute(
+                "UPDATE damage_encounters SET outcome='active' WHERE id=1",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            scalar("SELECT revision FROM live_chart_revisions WHERE encounter_id=1"),
+            2
+        );
+    }
+
+    #[test]
     fn migrates_an_existing_schema_28_database_to_proc_metrics() {
         let directory = tempfile::tempdir().unwrap();
         let database = Database::open(directory.path().join("loot-tracker.db")).unwrap();
-        assert_eq!(database.migrate().unwrap(), 67);
+        assert_eq!(database.migrate().unwrap(), 68);
         {
             let connection = database.connect().unwrap();
             connection.execute(
@@ -965,7 +1032,7 @@ mod tests {
                 .unwrap();
             assert_eq!(previous, 28);
         }
-        assert_eq!(database.migrate().unwrap(), 67);
+        assert_eq!(database.migrate().unwrap(), 68);
         let connection = database.connect().unwrap();
         let tables: i64 = connection
             .query_row(
@@ -995,7 +1062,7 @@ mod tests {
     fn repairs_misordered_inferred_dot_event_timestamps() {
         let directory = tempfile::tempdir().unwrap();
         let database = Database::open(directory.path().join("loot-tracker.db")).unwrap();
-        assert_eq!(database.migrate().unwrap(), 67);
+        assert_eq!(database.migrate().unwrap(), 68);
         {
             let connection = database.connect().unwrap();
             connection.execute(
@@ -1016,7 +1083,7 @@ mod tests {
                 .execute("DELETE FROM schema_migrations WHERE version>=28", [])
                 .unwrap();
         }
-        assert_eq!(database.migrate().unwrap(), 67);
+        assert_eq!(database.migrate().unwrap(), 68);
         let connection = database.connect().unwrap();
         let repaired: (String, String) = connection.query_row(
             "SELECT happened_at,damage_type FROM damage_events WHERE source_file LIKE 'dot://%'",
@@ -1034,7 +1101,7 @@ mod tests {
     fn guild_only_cleric_calls_migration_removes_non_guild_rows() {
         let directory = tempfile::tempdir().unwrap();
         let database = Database::open(directory.path().join("loot-tracker.db")).unwrap();
-        assert_eq!(database.migrate().unwrap(), 67);
+        assert_eq!(database.migrate().unwrap(), 68);
         {
             let connection = database.connect().unwrap();
             connection
@@ -1052,7 +1119,7 @@ mod tests {
                 .unwrap();
         }
 
-        assert_eq!(database.migrate().unwrap(), 67);
+        assert_eq!(database.migrate().unwrap(), 68);
         let connection = database.connect().unwrap();
         let channels: Vec<String> = connection
             .prepare("SELECT channel FROM cleric_heal_calls ORDER BY id")
@@ -1083,7 +1150,7 @@ mod tests {
             connection.execute("INSERT INTO completed_split_items(item_name,value_pp,disposition) VALUES('Legacy sale',100,'sold')", []).unwrap();
             connection.execute("INSERT INTO completed_split_items(item_name,value_pp,disposition) VALUES('Legacy consumed',50,'consumed')", []).unwrap();
         }
-        assert_eq!(database.migrate().unwrap(), 67);
+        assert_eq!(database.migrate().unwrap(), 68);
         let connection = database.connect().unwrap();
         let sold: (String, Option<String>) = connection.query_row("SELECT payout_status,paid_at FROM completed_split_items WHERE item_name='Legacy sale'", [], |row| Ok((row.get(0)?,row.get(1)?))).unwrap();
         let consumed: (String, Option<String>) = connection.query_row("SELECT payout_status,paid_at FROM completed_split_items WHERE item_name='Legacy consumed'", [], |row| Ok((row.get(0)?,row.get(1)?))).unwrap();
@@ -1115,7 +1182,7 @@ mod tests {
             let item_id = connection.last_insert_rowid();
             connection.execute("INSERT INTO completed_split_members(completed_split_item_id,member_name) VALUES(?,'One'),(?,'Two')", [item_id,item_id]).unwrap();
         }
-        assert_eq!(database.migrate().unwrap(), 67);
+        assert_eq!(database.migrate().unwrap(), 68);
         let connection = database.connect().unwrap();
         let seeded: i64 = connection
             .query_row("SELECT COUNT(*) FROM completed_split_payouts", [], |row| {

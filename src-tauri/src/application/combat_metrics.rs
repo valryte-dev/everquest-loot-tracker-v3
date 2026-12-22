@@ -270,9 +270,25 @@ pub fn load_recent_damage_for_encounters(
     connection: &Connection,
     encounter_ids: &[i64],
 ) -> Result<HashMap<i64, HashMap<String, u64>>, String> {
+    let cutoff: String = connection
+        .query_row(
+            "SELECT datetime('now','localtime','-12 seconds')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    load_recent_damage_for_encounters_at(connection, encounter_ids, &cutoff)
+}
+
+pub(super) fn load_recent_damage_for_encounters_at(
+    connection: &Connection,
+    encounter_ids: &[i64],
+    active_cutoff: &str,
+) -> Result<HashMap<i64, HashMap<String, u64>>, String> {
     let mut by_encounter: HashMap<i64, HashMap<String, u64>> = HashMap::new();
     for chunk in encounter_ids.chunks(QUERY_CHUNK_SIZE) {
-        let placeholders = std::iter::repeat_n("?", chunk.len())
+        let placeholders = (2..chunk.len() + 2)
+            .map(|index| format!("?{index}"))
             .collect::<Vec<_>>()
             .join(",");
         let sql = format!(
@@ -280,29 +296,27 @@ pub fn load_recent_damage_for_encounters(
              FROM damage_encounters encounter
              CROSS JOIN damage_events event INDEXED BY idx_damage_events_encounter_time
              WHERE encounter.id IN ({placeholders}) AND event.encounter_id=encounter.id
-               AND event.happened_at>=datetime(
-                   CASE WHEN encounter.outcome='active' THEN datetime('now','localtime')
-                        ELSE encounter.last_damage_at END,
-                   '-12 seconds'
-               )
-               AND datetime(event.happened_at)>=datetime(
-                   CASE WHEN encounter.outcome='active' THEN datetime('now','localtime')
-                        ELSE encounter.last_damage_at END,
-                   '-12 seconds'
-               )
+               AND event.happened_at>=CASE WHEN encounter.outcome='active' THEN ?1 ELSE datetime(encounter.last_damage_at,'-12 seconds') END
+               AND datetime(event.happened_at)>=CASE WHEN encounter.outcome='active' THEN ?1 ELSE datetime(encounter.last_damage_at,'-12 seconds') END
              GROUP BY event.encounter_id,event.attacker_name COLLATE NOCASE"
         );
         let mut statement = connection
             .prepare(&sql)
             .map_err(|error| error.to_string())?;
         let rows = statement
-            .query_map(params_from_iter(chunk.iter().copied()), |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, u64>(2)?,
-                ))
-            })
+            .query_map(
+                params_from_iter(
+                    std::iter::once(&active_cutoff as &dyn rusqlite::ToSql)
+                        .chain(chunk.iter().map(|id| id as &dyn rusqlite::ToSql)),
+                ),
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, u64>(2)?,
+                    ))
+                },
+            )
             .map_err(|error| error.to_string())?;
         for row in rows {
             let (encounter_id, attacker, damage) = row.map_err(|error| error.to_string())?;

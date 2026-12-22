@@ -102,7 +102,7 @@ export function App(){
  },[refresh]);
  useEffect(()=>{pageRef.current=page;setLoading(true);void refresh()},[page,refresh]);
  useEffect(()=>{
-  let unlisten:(()=>void)|undefined,stopped=false,running=false,queued=false,lastStatus="";
+  let unlisten:(()=>void)|undefined,stopped=false,running=false,queued=false,lastStatus="",fastCombat=false,lastPollAt=0;
   const poll=async()=>{
    queued=true;
    if(running)return;
@@ -110,8 +110,10 @@ export function App(){
    try{while(queued&&!stopped){
     queued=false;
     const fullCombat=pageRef.current==="damage";
+    lastPollAt=Date.now();
     const value=await getGlobalStatus(fullCombat);
     if(stopped)return;
+    fastCombat=fullCombat&&value.damageEncounters.some(row=>row.outcome==="active"&&row.liveChartCached);
     const statusSignature=JSON.stringify(value);
     if(statusSignature!==lastStatus){lastStatus=statusSignature;setGlobalStatus(value)}
     const current=dataRef.current;
@@ -130,7 +132,10 @@ export function App(){
    }}catch{}finally{running=false;if(queued&&!stopped)void poll()}
   };
   void poll();
-  const timer=window.setInterval(poll,1000);
+  const timer=window.setInterval(()=>{
+   const interval=fastCombat&&pageRef.current==="damage"?500:1000;
+   if(Date.now()-lastPollAt>=interval-25)void poll();
+  },500);
   if("__TAURI_INTERNALS__" in window)listen("system-task-changed",poll).then(value=>unlisten=value);
   return()=>{stopped=true;window.clearInterval(timer);unlisten?.()}
  },[]);

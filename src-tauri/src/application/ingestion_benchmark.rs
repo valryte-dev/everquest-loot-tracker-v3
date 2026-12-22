@@ -205,6 +205,67 @@ fn fixture_tracker(directory: &std::path::Path) -> DotTracker {
 }
 
 #[test]
+fn live_model_matches_each_committed_proc_and_dot_step_and_restart() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = open_fixture_database(&directory.path().join("loot.db"), false);
+    let log = directory.path().join("eqlog_Tester_P1999Green.txt");
+    fs::write(&log, []).unwrap();
+    let mut tracker = fixture_tracker(directory.path());
+    let mut model = crate::application::live_combat_model::LiveCombatModel::new(true);
+    let mut offsets = HashMap::from([(log.clone(), 0)]);
+    let mut mobs = HashMap::new();
+    let names = vec!["Tester".into(), "Friend".into()];
+    let mut writer = OpenOptions::new().append(true).open(&log).unwrap();
+    let observer = database.connect().unwrap();
+    let mut compared = 0;
+    for (index, line) in fixture(0, 1, true).lines().enumerate() {
+        writeln!(writer, "{line}").unwrap();
+        writer.flush().unwrap();
+        if index == 10 {
+            model = crate::application::live_combat_model::LiveCombatModel::new(true);
+        }
+        process_log_internal(&database, &log, &mut offsets, &mut mobs, Some(&mut tracker)).unwrap();
+        let encounters = observer
+            .prepare("SELECT id FROM damage_encounters ORDER BY id")
+            .unwrap()
+            .query_map([], |row| row.get::<_, i64>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        for id in encounters {
+            use crate::application::damage_meter;
+            assert_eq!(
+                serde_json::to_value(damage_meter::load(&database, id, names.clone()).unwrap())
+                    .unwrap(),
+                serde_json::to_value(
+                    damage_meter::load_with_model(&database, id, names.clone(), &model).unwrap()
+                )
+                .unwrap(),
+                "line {index}"
+            );
+            assert_eq!(
+                serde_json::to_value(damage_meter::load_momentum(&database, id).unwrap()).unwrap(),
+                serde_json::to_value(
+                    damage_meter::load_momentum_with_model(&database, id, &model).unwrap()
+                )
+                .unwrap(),
+                "line {index}"
+            );
+            compared += 1;
+        }
+    }
+    assert!(compared > 10);
+    assert!(model.stats().served > 0);
+    assert_eq!(
+        scalar(&observer, "SELECT SUM(damage) FROM damage_events"),
+        375
+    );
+    assert_eq!(
+        scalar(&observer, "SELECT COUNT(*) FROM proc_occurrences"),
+        1
+    );
+}
+#[test]
 fn coordinated_live_history_matches_independent_reconciliation_across_split_logs() {
     let directory = tempfile::tempdir().unwrap();
     let legacy_dir = directory.path().join("legacy");
@@ -387,10 +448,10 @@ fn suppression_range_migration_preserves_protection_and_uses_bounded_indexes() {
         INSERT INTO purged_damage_encounter_ranges(source_file,first_source_offset,last_source_offset,character_name,mob_name,started_at)
         VALUES('fixture',2,8,'Tester','Old purge','2026-09-05 10:00:00'),('fixture',21,25,'Tester','Later purge','2026-09-05 10:00:00');
         DROP INDEX idx_protected_damage_ranges_source_end; DROP INDEX idx_purged_damage_ranges_source_end;
-        DELETE FROM schema_migrations WHERE version=67;").unwrap();
+        DELETE FROM schema_migrations WHERE version>=67;").unwrap();
     drop(db);
-    assert_eq!(database.migrate().unwrap(), 67);
-    assert_eq!(database.migrate().unwrap(), 67);
+    assert_eq!(database.migrate().unwrap(), 68);
+    assert_eq!(database.migrate().unwrap(), 68);
     let db = database.connect().unwrap();
     assert_eq!(scalar(&db, "SELECT COUNT(*) FROM damage_encounters"), 4);
     assert_eq!(
@@ -655,6 +716,7 @@ fn run_raid_live_burst(canonical: bool) {
     let reuse_writer = std::env::var("ELT_BENCH_REUSE_WRITER_CONNECTION").as_deref() == Ok("1");
     let independent_charts =
         std::env::var("ELT_BENCH_RAID_INDEPENDENT_CHARTS").as_deref() == Ok("1");
+    let fast_charts = std::env::var("ELT_BENCH_RAID_FAST_CHARTS").as_deref() == Ok("1");
     let competing_history = std::env::var("ELT_BENCH_RAID_BACKFILL").as_deref() == Ok("1");
     let mut read_modes = if std::env::var("ELT_BENCH_RAID_CHART_ONLY").as_deref() == Ok("1") {
         vec![(true, false)]
@@ -734,6 +796,7 @@ fn run_raid_live_burst(canonical: bool) {
         let mut max_batch_ms = 0_f64;
         let mut chart_times = [Vec::<f64>::new(), Vec::new(), Vec::new()];
         let mut chart_freshness = [Vec::<f64>::new(), Vec::new(), Vec::new()];
+        let live_model = crate::application::live_combat_model::LiveCombatModel::from_environment();
         let mut history_records = 0;
         let mut history_seconds = 0.0;
         let history_log = dir.path().join("eqlog_HistoryFixture_P1999Green.txt");
@@ -778,6 +841,7 @@ fn run_raid_live_burst(canonical: bool) {
                     let burst_at = &burst_at;
                     let consumer_done = &consumer_done;
                     let markers = &markers;
+                    let model=&live_model;
                     scope.spawn(move || {
                         let mut samples = [Vec::new(), Vec::new(), Vec::new()];
                         let mut freshness = [Vec::new(), Vec::new(), Vec::new()];
@@ -811,12 +875,8 @@ fn run_raid_live_burst(canonical: bool) {
                                 if kind == 0 {
                                     let t = Instant::now();
                                     let meter_snapshot = serde_json::to_value(
-                                        crate::application::damage_meter::load(
-                                            database,
-                                            id,
-                                            names.clone(),
-                                        )
-                                        .unwrap(),
+                                        if model.enabled(){crate::application::damage_meter::load_with_model(database,id,names.clone(),model)}
+                                        else{crate::application::damage_meter::load(database,id,names.clone())}.unwrap()
                                     )
                                     .unwrap();
                                     samples[0].push(t.elapsed().as_secs_f64() * 1000.0);
@@ -839,10 +899,8 @@ fn run_raid_live_burst(canonical: bool) {
                                 } else if kind == 1 {
                                     let t = Instant::now();
                                     let momentum_snapshot = serde_json::to_value(
-                                        crate::application::damage_meter::load_momentum(
-                                            database, id,
-                                        )
-                                        .unwrap(),
+                                        if model.enabled(){crate::application::damage_meter::load_momentum_with_model(database,id,model)}
+                                        else{crate::application::damage_meter::load_momentum(database,id)}.unwrap()
                                     )
                                     .unwrap();
                                     samples[1].push(t.elapsed().as_secs_f64() * 1000.0);
@@ -863,9 +921,10 @@ fn run_raid_live_burst(canonical: bool) {
                                 } else {
                                     let t = Instant::now();
                                     let snapshot =
-                                        crate::application::data::global_combat_snapshot_mode(
+                                        crate::application::data::global_combat_snapshot_with_model(
                                             database,
                                             !shell_only,
+                                            Some(model),
                                         )
                                         .unwrap();
                                     samples[2].push(t.elapsed().as_secs_f64() * 1000.0);
@@ -889,10 +948,12 @@ fn run_raid_live_burst(canonical: bool) {
                             let wait = if independent_charts {
                                 // Match independent single-flight query start cadence
                                 // in the chart hooks and the global summary poll.
-                                Duration::from_millis(match kinds[0] {
-                                    0 => 750,
-                                    1 => 500,
-                                    _ => 1000,
+                                Duration::from_millis(match (fast_charts, kinds[0]) {
+                                    (true, 0 | 1) => 250,
+                                    (true, _) => 500,
+                                    (false, 0) => 750,
+                                    (false, 1) => 500,
+                                    (false, _) => 1000,
                                 })
                                 .saturating_sub(cycle_started.elapsed())
                             } else {
@@ -1009,6 +1070,40 @@ fn run_raid_live_burst(canonical: bool) {
             crate::application::damage_meter::load(&database, id, names.clone()).unwrap(),
         )
         .unwrap();
+        if live_model.enabled() && chart_reads {
+            assert!(
+                live_model.stats().served > 0,
+                "the in-memory projection was not exercised"
+            );
+            assert_eq!(
+                meter,
+                serde_json::to_value(
+                    crate::application::damage_meter::load_with_model(
+                        &database,
+                        id,
+                        names.clone(),
+                        &live_model
+                    )
+                    .unwrap()
+                )
+                .unwrap()
+            );
+            assert_eq!(
+                serde_json::to_value(
+                    crate::application::damage_meter::load_momentum(&database, id).unwrap()
+                )
+                .unwrap(),
+                serde_json::to_value(
+                    crate::application::damage_meter::load_momentum_with_model(
+                        &database,
+                        id,
+                        &live_model
+                    )
+                    .unwrap()
+                )
+                .unwrap()
+            );
+        }
         let latest = meter["cumulative"].as_array().unwrap().last().unwrap();
         for name in &names {
             assert_eq!(
@@ -1052,9 +1147,12 @@ fn run_raid_live_burst(canonical: bool) {
                     [false, true]
                 } {
                     let t = Instant::now();
-                    let snapshot =
-                        crate::application::data::global_combat_snapshot_mode(&database, full)
-                            .unwrap();
+                    let snapshot = crate::application::data::global_combat_snapshot_with_model(
+                        &database,
+                        full,
+                        Some(&live_model),
+                    )
+                    .unwrap();
                     let duration_ms = t.elapsed().as_secs_f64() * 1000.0;
                     if full {
                         full_read_ms.push(duration_ms);
@@ -1077,6 +1175,9 @@ fn run_raid_live_burst(canonical: bool) {
         run["chartBacklogPreemptions"] = json!(priority.backlog_preemptions);
         run["competingHistoryRecords"] = json!(history_records);
         run["competingHistorySeconds"] = json!(history_seconds);
+        run["liveCombatModel"] = json!(live_model.enabled());
+        run["fastCharts"] = json!(fast_charts);
+        run["liveCombatModelStats"] = json!(live_model.stats());
         println!("RAID_LIVE_BURST_PROGRESS {run}");
         runs.push(run);
     }

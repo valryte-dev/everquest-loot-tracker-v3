@@ -134,3 +134,9 @@ Migration 54 only adds `character_map_state`. Rolling the feature back is safe a
 ## Portrait Studio compatibility
 
 Checkpoint `pre-portrait-studio-2026-11-09` captures the complete pre-feature worktree. Portrait Studio is additive and does not change the SQLite schema. Versioned project JSON files live in the `portrait-projects` application-data directory; provider credentials live separately in the operating-system credential vault. Older builds ignore both. Rolling back does not change character profiles, inventory snapshots, model packs, combat data, or downloaded portrait images.
+
+## Schema 68: bounded live combat projection
+
+Checkpoint `pre-in-memory-combat-model-2026-12-21` captures the chart-first scheduler and previous SQL-only chart paths. Migration 68 adds an initially empty `live_chart_revisions` table with three invalidation triggers; it does not rewrite existing combat rows, rebuild an index, or change cursor formats. Normal event inserts do not write this table. Corrections and reopening of fights invalidate cached data in the same transaction. The cache is process-local and contains only committed data.
+
+Set `ELT_LIVE_COMBAT_MODEL=0` before starting the application to use the SQL-only projections without rolling back the executable or database. In a binary rollback, older code can ignore the additive table; preserve the database and its backup. Do not drop the derived revision table while a cache-enabled app is running. The normal restart and copied-database verification procedure above still applies.
