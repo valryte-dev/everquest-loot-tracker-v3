@@ -16,6 +16,7 @@ describe("DoT training replay",()=>{
  it("builds cumulative colored-bar data without leaking future events",()=>{
   const first=buildTrainingReplayFrames(report,1)[0];
   expect(first.totalDamage).toBe(80);
+  expect(first.directSpellBreakdown).toEqual([]);
   expect(first.fighters.map(fighter=>fighter.name)).toEqual(["Warrior"]);
   expect(first.fighters[0].incomingDamage).toBe(0);
   const afterIncoming=buildTrainingReplayFrames(report,2)[0];
@@ -23,6 +24,7 @@ describe("DoT training replay",()=>{
   const finished=buildTrainingReplayFrames(report,4)[0];
   expect(finished.totalDamage).toBe(245);
   expect(finished.fighters[0]).toMatchObject({name:"Cleric",totalDamage:165,spellCount:2,spellDirectDamage:40,spellDotDamage:125});
+  expect(finished.directSpellBreakdown).toEqual([{attacker:"Cleric",spellName:"non-melee",count:1,damage:40}]);
  });
  it("keeps incoming-only players and pets in the damage-taken ranking",()=>{
   const withIncomingOnly={...report,encounters:report.encounters.map(encounter=>({...encounter,incomingEvents:[...encounter.incomingEvents,{id:5,encounterId:1,happenedAt:"2026-09-06 10:00:03",attacker:"a golem",target:"Cleric pet",attack:"bash",damage:60,sourceOffset:6}]}))} as DotTrainingReport;

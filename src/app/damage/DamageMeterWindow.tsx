@@ -6,6 +6,7 @@ import type {DamageEncounter,GlobalStatusSnapshot} from "../../shared/contracts"
 import {getDamageMeterSnapshot,getGlobalStatus} from "../../shared/backend";
 import {formatCombatClock,groupPlayerSpellMetrics,participantCombatSeconds,rankIncomingTargets,rankMeterPlayers,summarizeMeterPlayerEffects,summarizePlayerEffects} from "./meterModel";
 import {useLiveEncounterQuery} from "./useLiveEncounterQuery";
+import {useDirectSpellSnapshot} from "./useDirectSpellSnapshot";
 import {focusedDamageEncounter,sortLiveEncountersByPlayerTarget} from "./model";
 import {calculateProcDps,DamageFighterBars,spellEffectTitle,type DamageFighterBarRow} from "./DamageFighterBars";
 import {DamageIncomingBars,IncomingDamageTotal} from "./DamageIncomingBars";
@@ -150,13 +151,14 @@ export function DamageMeterPanel({row,now,embedded=false,ultraCompact=false}:{ro
  const duration=Math.max(1,Math.floor((encounterEnd-stamp(row.startedAt))/1000));
  const players=rankMeterPlayers(row.players,row.totalDamage,encounterEnd);
  const names=players.slice(0,6).map(player=>player.name);
- const meter=useLiveEncounterQuery(row.id,[row.hitCount,row.totalDamage,row.spellDamage,row.lastDamageAt,row.procCount||0,row.outcome,names.join("|")].join(":"),!ultraCompact,row.outcome==="active"&&row.liveChartCached?250:row.players.length>=40||row.hitCount>=2000?750:500,async id=>({...(await getDamageMeterSnapshot(id,names)),names}),row.outcome==="active");
+ const meter=useLiveEncounterQuery(row.id,[row.hitCount,row.totalDamage,row.spellDamage,row.lastDamageAt,row.procCount||0,row.outcome,names.join("|")].join(":"),!ultraCompact,row.outcome==="active"&&row.liveChartCached?250:row.players.length>=40||row.hitCount>=2000?750:500,async id=>({...(await getDamageMeterSnapshot(id,names,false)),names}),row.outcome==="active");
+ const directSpells=useDirectSpellSnapshot(row,!ultraCompact);
  const incomingTargets=rankIncomingTargets(row.damageTargets||[]);
  const shares=new Map(previousShares.current);
- const effectsByPlayer=useMemo(()=>{const grouped=groupPlayerSpellMetrics(row.spellMetrics||[]),totals=summarizeMeterPlayerEffects(row,meter?.directSpells||[],grouped);return new Map(row.players.map(player=>{
+ const effectsByPlayer=useMemo(()=>{const grouped=groupPlayerSpellMetrics(row.spellMetrics||[]),totals=summarizeMeterPlayerEffects(row,directSpells?.directSpells||[],grouped);return new Map(row.players.map(player=>{
   const metrics=grouped.get(player.name.trim().toLowerCase())||[];
   return [player.name.toLowerCase(),{effects:totals.get(player.name.trim().toLowerCase())||summarizePlayerEffects(row,[],player.name),title:spellEffectTitle(metrics)}] as const;
- }))},[row.players,row.spellMetrics,meter?.directSpells]);
+ }))},[row.players,row.spellMetrics,directSpells?.directSpells]);
  useEffect(()=>{previousShares.current=new Map(players.map(player=>[player.name,player.contribution]))},[row.totalDamage,row.hitCount]);
  const incomingByName=useMemo(()=>new Map((row.damageTargets||[]).map(target=>[target.name.toLowerCase(),target.totalDamage])),[row.damageTargets]);
  const fighterRows:DamageFighterBarRow[]=players.map(player=>{
@@ -184,7 +186,7 @@ export function DamageMeterPanel({row,now,embedded=false,ultraCompact=false}:{ro
    <section className="meter-ranking-panel outgoing"><header><div><span>Outgoing</span><strong>Damage dealt</strong></div><b>{formatNumber(row.totalDamage)}</b></header><DamageFighterBars fighters={fighterRows}/></section>
    <section className="meter-ranking-panel incoming"><header><div><span>Incoming</span><strong>Damage taken</strong></div><IncomingDamageTotal totalDamage={row.incomingDamage||0} durationSeconds={duration}/></header><DamageIncomingBars targets={incomingTargets} activeCharacter={row.character}/></section>
   </div>
-  <DamageProcSpellStack row={row}/>
+  <DamageProcSpellStack row={row} directSpells={directSpells?.directSpellBreakdown}/>
   {meter&&<DamageTrendCharts cumulative={meter.cumulative} recent={meter.timeline} names={meter.names} durationSeconds={duration}/>}
  </article>;
 }

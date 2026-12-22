@@ -1,5 +1,6 @@
-import type {DamageTarget,DotTrainingEvent,DotTrainingIncomingEvent,DotTrainingReport} from "../../shared/contracts";
+import type {DamageTarget,DotTrainingEvent,DotTrainingIncomingEvent,DotTrainingReport,MeterDirectSpellBreakdown} from "../../shared/contracts";
 import {describeTrainingEventSource,type DamageSourceExplanation} from "./damageSources";
+import {summarizeDirectSpellBreakdown} from "./meterModel";
 
 export type TrainingReplayEvent=
  | (DotTrainingEvent&{direction:"outgoing";mobName:string;timeMs:number})
@@ -32,6 +33,7 @@ export interface TrainingReplayFrame {
  elapsedSeconds:number;
  fighters:TrainingReplayFighter[];
  incomingTargets:DamageTarget[];
+ directSpellBreakdown:MeterDirectSpellBreakdown[];
 }
 
 export const replayTime=(value:string)=>{
@@ -97,6 +99,7 @@ export function buildTrainingReplayFrames(report:DotTrainingReport,cursor:number
   });
   const totalDamage=events.reduce((sum,event)=>sum+event.damage,0);
   fighters.forEach(fighter=>fighter.contribution=fighter.totalDamage/Math.max(1,totalDamage)*100);
-  return [{encounterId:encounter.id,mobName:encounter.mobName,startedAt:encounter.startedAt,currentAt:new Date(currentMs).toISOString(),totalDamage,elapsedSeconds,fighters,incomingTargets}];
+  const directSpellBreakdown=summarizeDirectSpellBreakdown(events.map(event=>({attacker:event.attacker,attack:event.attack,damageType:event.damageType,damage:event.damage,source:event.sourceKind})));
+  return [{encounterId:encounter.id,mobName:encounter.mobName,startedAt:encounter.startedAt,currentAt:new Date(currentMs).toISOString(),totalDamage,elapsedSeconds,fighters,incomingTargets,directSpellBreakdown}];
  });
 }

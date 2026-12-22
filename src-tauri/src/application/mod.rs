@@ -635,15 +635,36 @@ pub async fn damage_meter_snapshot(
     state: tauri::State<'_, AppState>,
     id: i64,
     names: Vec<String>,
+    include_direct_spells: Option<bool>,
 ) -> Result<damage_meter::DamageMeterSnapshot, String> {
     let database = state.database.clone();
     let model = state.live_combat_model.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        if include_direct_spells == Some(false) {
+            return damage_meter::load_charts(
+                &database,
+                id,
+                names,
+                model.enabled().then_some(model.as_ref()),
+            );
+        }
         if model.enabled() {
             damage_meter::load_with_model(&database, id, names, &model)
         } else {
             damage_meter::load(&database, id, names)
         }
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+#[tauri::command]
+pub async fn damage_direct_spell_snapshot(
+    state: tauri::State<'_, AppState>,
+    id: i64,
+) -> Result<damage_meter::DirectSpellSnapshot, String> {
+    let database = state.database.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        damage_meter::load_direct_spell_snapshot(&database, id)
     })
     .await
     .map_err(|error| error.to_string())?

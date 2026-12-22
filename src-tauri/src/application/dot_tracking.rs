@@ -1,5 +1,6 @@
 use super::combat_metrics::{
     insert_or_get_damage_encounter, record_inferred_dot_tick, record_inferred_proc_damage,
+    relabel_spell_damage,
 };
 use crate::{
     domain::log_events::LogEvent,
@@ -44,6 +45,10 @@ struct RecentNonMelee {
     happened_at: NaiveDateTime,
     target_name: String,
     amount: u64,
+    // Older serialized generation boundaries did not retain the original
+    // line. Keep those readable; direct-cast recovery requires raw evidence.
+    #[serde(default)]
+    raw_line: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -200,17 +205,20 @@ impl DotTracker {
             source,
             source_offset,
             envelope,
+            raw,
             character,
             event,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn process_envelope(
         &mut self,
         connection: &rusqlite::Connection,
         source: &str,
         source_offset: i64,
         (happened_at, body): (NaiveDateTime, &str),
+        raw_line: &str,
         character: &str,
         event: Option<&LogEvent>,
     ) -> Result<usize, String> {
@@ -406,6 +414,43 @@ impl DotTracker {
                         } else {
                             ("direct_cast", "direct", None)
                         };
+                    // EQ may emit the actual nuke damage immediately before
+                    // Cast on Other, as with Call of Flame and Calefaction.
+                    // Only a matching local cast, same source/target/second
+                    // and consecutive log record can recover that amount.
+                    // Do not substitute catalog damage for a resisted cast.
+                    if direct_cast && profile.direct_damage.is_some_and(|amount| amount > 0) {
+                        if let Some(damage) = preceding_non_melee.as_ref().filter(|damage| {
+                            damage.source == source
+                                && damage.source_offset < source_offset
+                                && damage.target_name.eq_ignore_ascii_case(&target)
+                                && damage.happened_at == happened_at
+                                && damage.raw_line.as_ref().is_some_and(|raw| {
+                                    // A malformed or suppressed line may not
+                                    // reach this tracker. The source offsets
+                                    // prove physical adjacency (LF or CRLF).
+                                    (1..=2).contains(
+                                        &source_offset
+                                            .saturating_sub(damage.source_offset)
+                                            .saturating_sub(raw.len() as i64),
+                                    )
+                                })
+                        }) {
+                            if !spell_activity_exists(
+                                connection,
+                                source,
+                                source_offset,
+                                &profile.spell_name,
+                            )? {
+                                changed += record_preceding_cast_damage(
+                                    connection,
+                                    damage,
+                                    character,
+                                    &profile.spell_name,
+                                )?;
+                            }
+                        }
+                    }
                     changed += record_confirmed_landing(
                         connection,
                         source,
@@ -534,6 +579,11 @@ impl DotTracker {
                     happened_at,
                     target_name: mob_name.clone(),
                     amount: *amount,
+                    raw_line: self
+                        .recent_cast
+                        .as_ref()
+                        .filter(|cast| cast_resolution_matches(cast, &cast.spell_name, happened_at))
+                        .map(|_| raw_line.to_owned()),
                 });
             }
         }
@@ -869,6 +919,49 @@ fn record_unattributed_landing(
     )
 }
 
+fn record_preceding_cast_damage(
+    connection: &rusqlite::Connection,
+    damage: &RecentNonMelee,
+    character: &str,
+    spell_name: &str,
+) -> Result<usize, String> {
+    let Some(raw_line) = damage.raw_line.as_deref() else {
+        return Ok(0);
+    };
+    // The preceding hit may already have been credited by the legacy
+    // post-landing association to a previous spell. Relabel that exact row,
+    // but never steal a linked proc, edit other attackers, or double count.
+    let existing = connection.query_row(
+        "SELECT d.id,d.encounter_id,d.attack_kind FROM damage_events d
+         JOIN damage_encounters e ON e.id=d.encounter_id
+         WHERE d.source_file=?1 AND d.source_offset=?2 AND d.happened_at=?3
+           AND d.damage=?4 AND d.attacker_name=?5 COLLATE NOCASE AND d.damage_type='spell'
+           AND e.character_name=?5 COLLATE NOCASE AND e.mob_name=?6 COLLATE NOCASE
+           AND NOT EXISTS(SELECT 1 FROM proc_occurrences p WHERE p.encounter_id=d.encounter_id AND p.damage_event_id=d.id)",
+        params![damage.source,damage.source_offset,damage.happened_at.to_string(),damage.amount,character,damage.target_name],
+        |row|Ok((row.get::<_,i64>(0)?,row.get::<_,i64>(1)?,row.get::<_,String>(2)?)),
+    ).optional().map_err(|error|error.to_string())?;
+    if let Some((id, encounter_id, old_attack)) = existing {
+        return relabel_spell_damage(connection, encounter_id, id, &old_attack, spell_name);
+    }
+    // Use the ordinary idempotent damage writer and the original source
+    // offset. If a row exists but could not safely be reclassified, the
+    // writer's duplicate check leaves it untouched.
+    super::runtime::record_damage_event(
+        connection,
+        &damage.source,
+        damage.source_offset,
+        raw_line,
+        character,
+        character,
+        damage.happened_at,
+        &damage.target_name,
+        spell_name,
+        damage.amount,
+        "spell",
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn record_confirmed_landing(
     connection: &rusqlite::Connection,
@@ -1151,20 +1244,13 @@ fn record_proc_occurrence(
             None
         };
         let damage_event_id = if let Some((id, old_attack)) = existing {
-            if !old_attack.eq_ignore_ascii_case(&pending.spell_name) {
-                connection
-                    .execute(
-                        "UPDATE damage_events SET attack_kind=? WHERE id=?",
-                        params![pending.spell_name, id],
-                    )
-                    .map_err(|error| error.to_string())?;
-                // The existing update trigger maintains totals/counts, but not
-                // the old attack's maximum when its largest hit is reassigned.
-                connection.execute(
-                    "UPDATE damage_attack_type_summaries SET max_hit=(SELECT COALESCE(MAX(damage),0) FROM damage_events WHERE encounter_id=?1 AND attack_kind=?2 COLLATE NOCASE AND damage_type='spell') WHERE encounter_id=?1 AND attack_kind=?2 COLLATE NOCASE AND damage_type='spell'",
-                    params![encounter_id,old_attack],
-                ).map_err(|error|error.to_string())?;
-            }
+            relabel_spell_damage(
+                connection,
+                encounter_id,
+                id,
+                &old_attack,
+                &pending.spell_name,
+            )?;
             Some(id)
         } else {
             changed += record_inferred_proc_damage(

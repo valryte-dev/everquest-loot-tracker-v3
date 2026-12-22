@@ -426,6 +426,33 @@ pub fn load_activity_for_encounters(
     Ok(by_encounter)
 }
 
+/// Reclassify one already recorded spell hit without changing its amount,
+/// source identity, participant summary or encounter damage totals.
+pub(super) fn relabel_spell_damage(
+    connection: &Connection,
+    encounter_id: i64,
+    event_id: i64,
+    old_attack: &str,
+    new_attack: &str,
+) -> Result<usize, String> {
+    if old_attack.eq_ignore_ascii_case(new_attack) {
+        return Ok(0);
+    }
+    let updated = connection
+        .execute(
+            "UPDATE damage_events SET attack_kind=? WHERE id=?",
+            params![new_attack, event_id],
+        )
+        .map_err(|error| error.to_string())?;
+    // The attack-summary trigger moves totals/counts but cannot lower the
+    // old category's maximum when its largest hit changes classification.
+    connection.execute(
+        "UPDATE damage_attack_type_summaries SET max_hit=(SELECT COALESCE(MAX(damage),0) FROM damage_events WHERE encounter_id=?1 AND attack_kind=?2 COLLATE NOCASE AND damage_type='spell') WHERE encounter_id=?1 AND attack_kind=?2 COLLATE NOCASE AND damage_type='spell'",
+        params![encounter_id,old_attack],
+    ).map_err(|error|error.to_string())?;
+    Ok(updated)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn record_inferred_proc_damage(
     connection: &rusqlite::Connection,
