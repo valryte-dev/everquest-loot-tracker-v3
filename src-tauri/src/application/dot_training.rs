@@ -9,6 +9,7 @@ use crate::{
 use chrono::{Duration, NaiveDateTime};
 use serde::Serialize;
 use std::{
+    collections::HashMap,
     fs,
     path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
@@ -203,6 +204,24 @@ pub fn analyze(
         &applications,
         &procs,
     )?;
+    let unattributed = {
+        let mut statement = connection.prepare("SELECT landing_source_offset,spell_name,target_name FROM combat_spell_activity WHERE source_kind='unknown'").map_err(|error| error.to_string())?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|error| error.to_string())?;
+        let mut by_offset = HashMap::<i64, Vec<(String, String)>>::new();
+        for row in rows {
+            let (offset, spell, target) = row.map_err(|error| error.to_string())?;
+            by_offset.entry(offset).or_default().push((spell, target));
+        }
+        by_offset
+    };
     let interpreted = interpret_lines(
         &lines,
         &character,
@@ -210,6 +229,7 @@ pub fn analyze(
         &procs,
         &events,
         &combat_profiles,
+        &unattributed,
     );
     let recognized_count = interpreted
         .iter()
@@ -224,7 +244,7 @@ pub fn analyze(
         && procs.is_empty()
         && !events.iter().any(|event| event.damage_type == "spell")
     {
-        warnings.push("No pasted line produced a DoT application or an attack-confirmed proc from a cached Cast on Other message.".into());
+        warnings.push("No pasted line produced a confirmed DoT or proc. The replay does not have an equipped-weapon snapshot; an attack after a spell landing alone is insufficient.".into());
     }
     let unknown = applications
         .iter()
@@ -461,6 +481,7 @@ fn interpret_lines(
     procs: &[DotTrainingProc],
     events: &[DotTrainingEvent],
     combat_profiles: &[CombatSpellProfile],
+    unattributed: &HashMap<i64, Vec<(String, String)>>,
 ) -> Vec<DotTrainingLine> {
     lines.iter().map(|(line_number, offset, raw)| {
         let envelope = parse_envelope(raw);
@@ -476,6 +497,10 @@ fn interpret_lines(
             })
             .collect();
         let mut decisions = Vec::new();
+        let unknown_landing = unattributed.contains_key(offset);
+        for (spell, target) in unattributed.get(offset).into_iter().flatten() {
+            decisions.push(format!("Recognized {spell} on {target}, but there was insufficient evidence of the active character's ownership. No proc count or inferred damage was added."));
+        }
         for dot in &landed {
             decisions.push(format!("Matched {} from its cached Cast on Other message; target = {}.", dot.spell_name, dot.target_name));
             decisions.push(format!("Caster = {} via {}. {} damage every {} seconds for {} ticks ({} total if uninterrupted).", dot.caster_name, attribution_label(&dot.attribution_method), dot.damage_per_tick, dot.tick_interval_seconds, dot.total_ticks, dot.damage_per_tick * u64::from(dot.total_ticks)));
@@ -502,14 +527,10 @@ fn interpret_lines(
             } else if proc.caster_name == "Unidentified player" {
                 format!("Matched {} from the spell catalog on {}; the immediately following same-target attack/riposte confirmed a proc, but did not prove which player caused it.", proc.spell_name, proc.target_name)
             } else {
-                format!("Matched {} from the spell catalog on {}; the immediately following same-target attack/riposte identified {}.", proc.spell_name, proc.target_name, proc.caster_name)
+                format!("Matched {} from the proc catalog on {}; corroborating damage or recent weapon evidence and the following same-target attack identify {}.", proc.spell_name, proc.target_name, proc.caster_name)
             });
-            if proc.direct_damage > 0 {
-                decisions.push(if preceding_non_melee {
-                    format!("Assigned {} logged non-melee damage to the active character's proc; the following melee damage remains separate.", proc.direct_damage)
-                } else {
-                    format!("Added {} inferred direct proc damage from the catalog exactly once; the following melee damage remains separate.", proc.direct_damage)
-                });
+            if proc.direct_damage > 0 && preceding_non_melee {
+                decisions.push(format!("Assigned {} logged non-melee damage to the active character's proc; the following melee damage remains separate.", proc.direct_damage));
             }
         }
         for proc in &confirmed_procs {
@@ -556,7 +577,7 @@ fn interpret_lines(
         }
         for event in direct { decisions.push(format!("Recorded explicit {} damage: {} used {} for {}.", event.damage_type, event.attacker, event.attack, event.damage)); }
         let (parser_event, summary) = parsed.as_ref().map(describe_event).unwrap_or_else(|| ("none".into(), if envelope.is_some() { "No standard combat event recognized.".into() } else { "Invalid or missing EverQuest timestamp envelope.".into() }));
-        let status = if !landed_procs.is_empty() || !confirmed_procs.is_empty() { "proc" } else if !landed.is_empty() { "dot" } else if parsed.is_some() { "recognized" } else if envelope.is_none() { "invalid" } else { "ignored" };
+        let status = if !landed_procs.is_empty() || !confirmed_procs.is_empty() { "proc" } else if !landed.is_empty() { "dot" } else if parsed.is_some() || unknown_landing { "recognized" } else if envelope.is_none() { "invalid" } else { "ignored" };
         DotTrainingLine { line_number:*line_number, source_offset:*offset, happened_at:envelope.map(|value|value.0.to_string()), raw_line:raw.clone(), status:status.into(), parser_event, summary, decisions }
     }).collect()
 }
@@ -801,12 +822,12 @@ mod tests {
             false,
         )
         .unwrap();
-        assert_eq!(proc_report.encounters[0].dots[0].caster_name, "Asquatii");
-        assert_eq!(proc_report.encounters[0].dots[0].attribution_method, "proc");
-        assert!(proc_report.lines[1]
+        assert!(proc_report.encounters[0].dots.is_empty());
+        assert!(proc_report.encounters[0].procs.is_empty());
+        assert!(proc_report.lines[0]
             .decisions
             .iter()
-            .any(|decision| decision.contains("immediately preceding")));
+            .any(|decision| decision.contains("insufficient evidence")));
         let observed_dot_proc_report = analyze(
             &catalog,
             "[Sun Sep 06 20:46:11 2026] Drusella Sathir staggers as the light of dawn washes over it.

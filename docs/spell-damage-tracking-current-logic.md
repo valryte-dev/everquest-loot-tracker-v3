@@ -174,7 +174,13 @@ Without a qualifying active-character glow, direct cast, or cataloged item-click
 - local melee damage event; or
 - observed melee damage event whose attacker is the active character represented by `You`.
 
-Caster selection is intentionally limited to the active character. If matching generic non-melee damage immediately preceded the landing, the caster is the active character and the logged amount is used as direct proc damage. Otherwise, the confirming combat actor must be the active character represented by `You`; fixed catalog direct damage is used when available. A confirming attack by any other player consumes and discards the candidate without adding proc count, direct damage, or calculated DoT ticks. DoT attribution and activity become `proc`, and a `proc_occurrences` row is created only for the active character.
+Caster selection is intentionally limited to the active character. A following melee attack alone never confirms ownership. The damage-based rule requires a known item-to-proc mapping or explicit proc-only spell rule, an immediately preceding same-target, same-second generic non-melee damage line, and the immediately following local attack within one second of the landing. For an explicit proc-only effect, an exact catalog-to-logged damage match can also confirm the local proc when another player's attack immediately follows. Direct proc damage is always the logged amount; the catalog maximum is never substituted. Ambiguous landing names may use a recent equipped-weapon match or remain unidentified, but still require logged damage.
+
+Pure DoT proc landings cannot provide a non-melee damage line. These require a unique matching weapon in a snapshot captured at or before the landing and no more than 15 minutes old, an instant zero-mana effect with no listed castable classes or acquisition method, and the next same-target local attack. This is a conservative inference, not proof that the player has not swapped weapons. A stale snapshot, a later inventory export, an unrelated equipped item or a globally unique catalog mapping cannot establish ownership. Recognized candidates rejected at a local attack remain visible as `Unattributed` spell activity with zero proc count and zero inferred damage. Observed-player attribution remains paused.
+
+The December 22 Smaash log is a regression fixture: Hungry Earth (26), Torbas Acid Blast (220), and an ambiguous `staggers` landing immediately followed by local melee attacks previously produced false procs. Hungry Earth is a castable Necromancer spell as well as a Gravebinder proc; neither Torbas Acid Blast nor Wrath of Nature has a weapon-proc mapping in the local catalog. A unique catalog source is not a captured weapon. The fixture now records these landings and an unsupported Dawncall landing without claiming their damage. The stricter rule applies to subsequent ingestion and replay; stored encounters are not rewritten automatically.
+
+Validation: all 326 Rust and 236 frontend tests, formatting, strict Clippy and the production frontend build passed. The regression preserves the fixture's 104 points of ordinary melee damage and rejects all four unsupported spell landings (plus the stale-weapon DoT case). The 200-fighter, 600,000-hit raid fixture with 100,000 historical encounters and competing historical writes retained exact 31.8 million damage and zero final backlog. Drain was 30.77 s; meter/momentum/global query p95 was 25.20/24.23/28.43 ms and append-to-chart p95 was 865/864/1,045 ms. These all-melee results are comparable to the previously published run and do not isolate spell-heavy ingestion overhead. Equipment and spell-name lookups occur only for candidate landings, not every melee event. No schema migration or automatic backfill is needed; the v3.25.1 tag remains the rollback point.
 
 **Audit flags:** inserted log chatter can make valid local procs fail; only one pending proc exists across simultaneous fights; an item-click-only spell needs a catalog source rule to remain visible without corrupting totals; no rule proves which equipped weapon caused the proc.
 
@@ -201,7 +207,7 @@ The 271-point pierce remains ordinary observed melee damage. Dawncall is not sto
 
 Explicit damage enters `damage_events` and updates encounter totals, spell damage, hit count, max hit, participant summaries, and DPS.
 
-An attack-confirmed proc uses the immediately preceding logged non-melee amount or catalog `direct_damage > 0`. If the original non-melee event was already stored for the same fight, caster, timestamp and amount, the parser reclassifies that event and links it to the proc occurrence. Otherwise it creates one synthetic event:
+An evidence-confirmed direct proc uses the immediately preceding logged non-melee amount. If the original non-melee event was already stored for the same fight, caster, timestamp and amount, the parser reclassifies that event and links it to the proc occurrence. Otherwise it creates one event for the observed amount, retaining the proc's source offsets:
 
 ```text
 source_file = proc://<occurrence id>
@@ -213,7 +219,7 @@ attacker = confirmed caster
 
 The confirming melee hit remains separate. Pure direct casts and item clicks do not infer catalog direct damage; current logic expects their explicit damage line.
 
-**Audit flags:** duplicate suppression recognizes an explicit attack name equal to a known spell; hybrid direct damage is inferred only for confirmed procs, not direct casts or item clicks. For the three-line active proc sequence, the logged non-melee amount overrides the catalog fallback.
+**Audit flags:** duplicate suppression recognizes an explicit attack name equal to a known spell. Direct and hybrid direct proc damage is never inferred from the catalog; missing direct proc damage lines remain uncounted.
 
 ## DoT accounting
 
@@ -274,7 +280,7 @@ Complete timestamped line
   +-- ordinary parser -> persist explicit outgoing/incoming damage
   +-- spell tracker
        +-- consume prior one-line proc candidate
-       |    +-- same-target melee/riposte -> confirm
+       |    +-- same-target melee/riposte + corroborating evidence -> confirm
        |    +-- otherwise -> discard
        +-- named explicit spell damage -> disable future DoT inference
        +-- flush inferred ticks due at this timestamp
@@ -283,8 +289,9 @@ Complete timestamped line
             +-- glow <= 3s -> item click
             +-- else matching cast time -> direct
             +-- else -> keep memory-only and wait one line for proc evidence
-            +-- preceding generic non-melee + confirmation -> active-character proc, logged damage
-            +-- otherwise `You` confirmation -> active-character proc, catalog damage
+            +-- known proc + preceding generic non-melee + confirmation -> active-character proc, logged damage
+            +-- instant pure DoT + fresh matching weapon + local attack -> inferred DoT proc
+            +-- otherwise `You` confirmation -> unattributed activity, no proc or damage
             +-- otherwise observed-player confirmation -> discard
             +-- confirmed attribution -> persist activity/application/encounter
 ```

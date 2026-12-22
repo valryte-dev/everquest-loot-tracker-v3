@@ -136,6 +136,9 @@ pub struct CombatSpellProfile {
     pub tick_count: Option<u32>,
     pub tick_interval_seconds: u32,
     pub casting_time_seconds: Option<f64>,
+    /// Metadata hint, not proof of ownership: an instant, zero-mana spell with
+    /// no listed castable class or acquisition method may be an item effect.
+    pub instant_item_effect: bool,
     pub observed_source_kind: Option<String>,
     pub observed_source_name: Option<String>,
 }
@@ -312,7 +315,7 @@ impl SpellCatalog {
             .prepare(
                 "SELECT i.spell_name,i.cast_on_other,i.damage_kind,i.direct_damage,i.damage_per_tick,
                         i.tick_count,i.tick_interval_seconds,i.casting_time,
-                        r.observed_source_kind,r.source_name
+                        r.observed_source_kind,r.source_name,i.classes_json,i.mana,i.where_to_obtain
                  FROM spell_info i
                  LEFT JOIN spell_source_rules r ON r.spell_name=i.spell_name COLLATE NOCASE
                  WHERE i.cast_on_other<>''
@@ -333,6 +336,11 @@ impl SpellCatalog {
                     tick_count: row.get(5)?,
                     tick_interval_seconds: row.get(6)?,
                     casting_time_seconds: parse_seconds(&row.get::<_, String>(7)?),
+                    instant_item_effect: parse_seconds(&row.get::<_, String>(7)?) == Some(0.0)
+                        && row.get::<_, String>(11)?.trim() == "0"
+                        && row.get::<_, String>(12)?.trim().is_empty()
+                        && serde_json::from_str::<Vec<SpellClass>>(&row.get::<_, String>(10)?)
+                            .is_ok_and(|classes| classes.is_empty()),
                     observed_source_kind: row.get(8)?,
                     observed_source_name: row.get(9)?,
                 })
