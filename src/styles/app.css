@@ -520,7 +520,9 @@
 @media(max-width:1180px){.damage-command-center{grid-template-columns:1fr}.damage-command-rail{grid-template-columns:minmax(280px,.42fr) minmax(0,1fr)}.damage-command-rail .cleric-chain-history{grid-column:1/-1}}
 @media(max-width:760px){.damage-command-rail{grid-template-columns:1fr}.cleric-target-picker form{flex-basis:220px}}
 .meter-player,.meter-incoming-bars>article{contain:layout paint style;content-visibility:auto;contain-intrinsic-size:auto 68px}
-.meter-contribution,.meter-incoming-bars>article>i{inset:0;width:100%;transform:scaleX(var(--meter-fill,0));transform-origin:left center;transition:transform .22s ease-out;will-change:transform}
+.meter-contribution,.meter-incoming-bars>article>i{inset:0;width:100%;transform:scaleX(var(--meter-fill,0));transform-origin:left center;transition:transform .22s ease-out}
+.is-raid-ranking .meter-contribution,.meter-incoming-bars.is-raid-ranking>article>i,.meter-ultra-players.is-raid-ranking>article>i{transition:none;will-change:auto}
+.meter-ultra-players>article{content-visibility:auto;contain:layout paint style;contain-intrinsic-size:auto 38px}
 
 /* Damage history rankings: damage and weighted DPS remain paired at wide sizes. */
 .damage-overview{grid-template-columns:repeat(2,minmax(0,1fr))}

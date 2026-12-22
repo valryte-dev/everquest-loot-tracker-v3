@@ -1,4 +1,8 @@
 use super::proc_coach::{validate_saved_review, ProcCoachSavedReview};
+use super::{
+    log_batch::read_complete_record,
+    log_source_evidence::{Anchor, Resolver},
+};
 use crate::infrastructure::{database::Database, paths};
 use chrono::{NaiveDateTime, Utc};
 use rusqlite::{params, OptionalExtension};
@@ -6,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
     fs::{self, File},
-    io::{BufRead, BufReader, Seek, SeekFrom, Write},
+    io::{BufReader, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
 
@@ -209,9 +213,31 @@ fn capture_lines(
     database: &Database,
     source: &EncounterSource,
 ) -> Result<(Vec<String>, String), String> {
-    let path = Path::new(&source.source_file);
-    if path.is_file() {
-        if let Ok(lines) = capture_source_window(path, source.first_offset, source.last_offset) {
+    let connection = database.connect().map_err(|e| e.to_string())?;
+    // Prefer exact retained physical damage evidence. An encounter can begin
+    // with a miss or landing rather than a retained damage row, so fall back
+    // to the original encounter's timestamp and target at its first offset.
+    let query_anchor = |table: &str| -> Result<Option<(i64, String)>, String> {
+        connection.query_row(&format!("SELECT source_offset,raw_line FROM {table} WHERE encounter_id=? AND source_file=? ORDER BY happened_at,id LIMIT 1"),params![source.id,source.source_file],|row|Ok((row.get(0)?,row.get(1)?))).optional().map_err(|e|e.to_string())
+    };
+    let exact = match query_anchor("damage_events")? {
+        Some(anchor) => Some(anchor),
+        None => query_anchor("damage_received_events")?,
+    };
+    let anchor = match &exact {
+        Some((offset, raw)) => Anchor::Exact {
+            offset: *offset,
+            raw,
+        },
+        None => Anchor::TimestampTarget {
+            offset: source.first_offset,
+            happened_at: &source.started_at,
+            target: &source.mob_name,
+        },
+    };
+    if let Some(file) = Resolver::new(&connection).resolve(&source.source_file, &[anchor])? {
+        if let Ok(lines) = capture_source_window_file(file, source.first_offset, source.last_offset)
+        {
             if !lines.is_empty() {
                 return Ok((lines, "source-window".into()));
             }
@@ -223,12 +249,21 @@ fn capture_lines(
     ))
 }
 
+#[cfg(test)]
 fn capture_source_window(
     path: &Path,
     first_offset: i64,
     last_offset: i64,
 ) -> Result<Vec<String>, String> {
-    let mut file = File::open(path).map_err(|error| error.to_string())?;
+    let file = File::open(path).map_err(|error| error.to_string())?;
+    capture_source_window_file(file, first_offset, last_offset)
+}
+
+fn capture_source_window_file(
+    mut file: File,
+    first_offset: i64,
+    last_offset: i64,
+) -> Result<Vec<String>, String> {
     let seek_offset = first_offset.saturating_sub(256 * 1024).max(0) as u64;
     file.seek(SeekFrom::Start(seek_offset))
         .map_err(|error| error.to_string())?;
@@ -239,28 +274,33 @@ fn capture_source_window(
     let mut after = 0_usize;
     if seek_offset > 0 {
         let mut partial = Vec::new();
-        let read = reader
-            .read_until(b'\n', &mut partial)
-            .map_err(|error| error.to_string())?;
-        offset += read as i64;
+        let Some(record) =
+            read_complete_record(&mut reader, &mut partial).map_err(|e| e.to_string())?
+        else {
+            return Ok(Vec::new());
+        };
+        offset += record.bytes as i64;
     }
     loop {
         let mut bytes = Vec::new();
-        let read = reader
-            .read_until(b'\n', &mut bytes)
-            .map_err(|error| error.to_string())?;
-        if read == 0 {
+        let Some(record) =
+            read_complete_record(&mut reader, &mut bytes).map_err(|e| e.to_string())?
+        else {
             break;
-        }
+        };
         let line_offset = offset;
-        offset += read as i64;
+        offset += record.bytes as i64;
         while bytes
             .last()
             .is_some_and(|byte| *byte == b'\n' || *byte == b'\r')
         {
             bytes.pop();
         }
-        let line = String::from_utf8_lossy(&bytes).into_owned();
+        let line = if record.oversized {
+            format!("[Oversized log record: {} bytes]", record.bytes)
+        } else {
+            String::from_utf8_lossy(&bytes).into_owned()
+        };
         if line_offset < first_offset {
             if before.len() == CONTEXT_LINES {
                 before.pop_front();
@@ -422,11 +462,16 @@ fn duration_seconds(started_at: &str, last_damage_at: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        append_coach_review, capture_source_window, sanitize, write_document, ReplayFightSummary,
-        ReplayFile, ReplaySource,
+        append_coach_review, capture_lines, capture_source_window, encounter_source, sanitize,
+        write_document, ReplayFightSummary, ReplayFile, ReplaySource,
     };
     use crate::application::proc_coach::ProcCoachSavedReview;
-    use std::{fs, io::Write};
+    use crate::infrastructure::database::Database;
+    use rusqlite::params;
+    use std::{
+        fs::{self, File},
+        io::Write,
+    };
 
     #[test]
     fn source_window_keeps_leading_and_trailing_proc_context() {
@@ -445,6 +490,83 @@ mod tests {
         let lines = capture_source_window(&path, offsets[15], offsets[20]).unwrap();
         assert_eq!(lines.first().unwrap(), "line 3");
         assert_eq!(lines.last().unwrap(), "line 31");
+    }
+
+    #[test]
+    fn saved_encounter_resolves_rotated_source_and_refuses_replacement() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::open(directory.path().join("test.db")).unwrap();
+        database.migrate().unwrap();
+        let path = directory.path().join("eqlog_Tester_P1999Green.txt");
+        let alias = directory.path().join("eqlog_Tester_P1999Green.txt.1");
+        let raw = "[Sat Sep 05 10:00:00 2026] You crush a frost giant for 50 points of damage.";
+        let text = format!("{raw}\r\n[Sat Sep 05 10:00:01 2026] You have slain a frost giant!\r\n");
+        fs::write(&path, text.as_bytes()).unwrap();
+        let source = path.display().to_string();
+        let mut connection = database.connect().unwrap();
+        connection.execute("INSERT INTO damage_encounters(character_name,mob_name,started_at,last_damage_at,source_file,first_source_offset,last_source_offset) VALUES('Tester','a frost giant','2026-09-05 10:00:00','2026-09-05 10:00:01',?,0,?)",params![source,raw.len()+2]).unwrap();
+        let id = connection.last_insert_rowid();
+        connection.execute("INSERT INTO damage_events(encounter_id,happened_at,damage_type,attack_kind,damage,raw_line,source_file,source_offset) VALUES(?,'2026-09-05 10:00:00','melee','crush',50,?,?,0)",params![id,raw,source]).unwrap();
+        let tx = connection.transaction().unwrap();
+        let mut file = File::open(&path).unwrap();
+        let generation = super::super::log_source_identity::observe(
+            &tx,
+            &mut file,
+            &source,
+            "Tester",
+            text.len() as u64,
+            0,
+        )
+        .unwrap();
+        super::super::log_source_identity::commit_boundary(
+            &tx,
+            &generation,
+            &mut file,
+            text.len() as u64,
+            text.as_bytes(),
+            None,
+            None,
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        drop(file);
+        fs::rename(&path, &alias).unwrap();
+        fs::write(&path, vec![b'x'; text.len()]).unwrap();
+        let tx = connection.transaction().unwrap();
+        let mut old = File::open(&alias).unwrap();
+        super::super::log_source_identity::observe(
+            &tx,
+            &mut old,
+            &alias.display().to_string(),
+            "Tester",
+            text.len() as u64,
+            0,
+        )
+        .unwrap();
+        let mut new = File::open(&path).unwrap();
+        super::super::log_source_identity::observe(
+            &tx,
+            &mut new,
+            &source,
+            "Tester",
+            text.len() as u64,
+            text.len() as u64,
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        drop(old);
+        drop(new);
+        let encounter = encounter_source(&database, id).unwrap();
+        let (lines, mode) = capture_lines(&database, &encounter).unwrap();
+        assert_eq!(mode, "source-window");
+        assert_eq!(lines[0], raw);
+        assert!(lines[1].contains("slain"));
+        // In this disposable fixture only, remove the actual archive. A wrong
+        // replacement must never be displayed as the original encounter.
+        fs::remove_file(&alias).unwrap();
+        let (lines, mode) = capture_lines(&database, &encounter).unwrap();
+        assert_eq!(mode, "retained-events");
+        assert_eq!(lines, vec![raw]);
     }
 
     #[test]

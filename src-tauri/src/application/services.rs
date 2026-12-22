@@ -64,14 +64,11 @@ fn preferred_release_asset(release: &Value, platform: &str) -> Option<(String, S
 }
 
 pub fn start_update_check(
-    database_path: PathBuf,
+    database: Database,
     app_handle: tauri::AppHandle,
     revision: Arc<AtomicU64>,
 ) {
     thread::spawn(move || {
-        let Ok(database) = Database::open(database_path) else {
-            return;
-        };
         if update_check_is_recent(&database) {
             return;
         }
@@ -83,14 +80,11 @@ pub fn start_update_check(
 }
 
 pub fn start_market_refresh(
-    database_path: PathBuf,
+    database: Database,
     app_handle: tauri::AppHandle,
     revision: Arc<AtomicU64>,
 ) {
     thread::spawn(move || {
-        let Ok(database) = Database::open(database_path) else {
-            return;
-        };
         let recent = database.connect().ok().and_then(|connection| {
             connection.query_row(
                 "SELECT MAX(fetched_at) FROM item_market_values WHERE server='Green' COLLATE NOCASE AND is_manual=0",
@@ -103,18 +97,21 @@ pub fn start_market_refresh(
             return;
         }
         let result = refresh_market(&database);
-        if let Ok(connection) = database.connect() {
-            let (level, message) = match &result {
-                Ok(value) => (
-                    "info",
-                    format!("PigParse market refresh loaded {} records", value["count"]),
-                ),
-                Err(error) => ("error", format!("PigParse market refresh failed: {error}")),
-            };
-            let _ = connection.execute(
-                "INSERT INTO application_logs(level,area,message) VALUES(?, 'market', ?)",
-                params![level, message],
-            );
+        {
+            let _writer_guard = database.writer_guard();
+            if let Ok(connection) = database.connect() {
+                let (level, message) = match &result {
+                    Ok(value) => (
+                        "info",
+                        format!("PigParse market refresh loaded {} records", value["count"]),
+                    ),
+                    Err(error) => ("error", format!("PigParse market refresh failed: {error}")),
+                };
+                let _ = connection.execute(
+                    "INSERT INTO application_logs(level,area,message) VALUES(?, 'market', ?)",
+                    params![level, message],
+                );
+            }
         }
         if result.is_ok() {
             revision.fetch_add(1, Ordering::Relaxed);
@@ -142,8 +139,10 @@ pub fn check_for_update(database: &Database) -> Result<Value, String> {
                 .map_err(err)
         });
 
-    let connection = database.connect().map_err(|error| error.to_string())?;
-    match response {
+    let _writer_guard = database.writer_guard();
+    let mut db_connection = database.connect().map_err(|error| error.to_string())?;
+    let connection = db_connection.transaction().map_err(sql)?;
+    let result = match response {
         Ok(release) => {
             let tag = release
                 .get("tag_name")
@@ -212,7 +211,9 @@ pub fn check_for_update(database: &Database) -> Result<Value, String> {
                 .map_err(sql)?;
             Ok(json!({"available": false, "error": message}))
         }
-    }
+    };
+    connection.commit().map_err(sql)?;
+    result
 }
 
 fn update_check_is_recent(database: &Database) -> bool {
@@ -265,6 +266,7 @@ pub fn refresh_market(database: &Database) -> Result<Value, String> {
         return Err("PigParse returned no market values".into());
     }
     let now = Local::now().to_rfc3339();
+    let _writer_guard = database.writer_guard();
     let mut c = database.connect().map_err(|e| e.to_string())?;
     let tx = c.transaction().map_err(sql)?;
     tx.execute(
@@ -371,6 +373,7 @@ fn upload_files(database: &Database, files: Vec<Value>) -> Result<Value, String>
         .as_deref()
         .and_then(|v| serde_json::from_str::<Value>(v).ok())
         .and_then(|v| v.get("token").and_then(Value::as_str).map(str::to_owned));
+    drop(c);
     let client = Client::builder()
         .timeout(Duration::from_secs(45))
         .build()
@@ -398,6 +401,9 @@ fn upload_files(database: &Database, files: Vec<Value>) -> Result<Value, String>
     let url = text(&value, "url");
     let stored = json!({"token":text(&value,"token"),"url":url,"expires":text(&value,"expires")})
         .to_string();
+    let _writer_guard = database.writer_guard();
+    let mut db_connection = database.connect().map_err(|e| e.to_string())?;
+    let c = db_connection.transaction().map_err(sql)?;
     c.execute("INSERT INTO app_settings(key,value) VALUES('planner_import_claim',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[stored]).map_err(sql)?;
     c.execute("INSERT INTO app_settings(key,value) VALUES('planner_import_url',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[&url]).map_err(sql)?;
     for file in &files {
@@ -407,6 +413,7 @@ fn upload_files(database: &Database, files: Vec<Value>) -> Result<Value, String>
         )
         .map_err(sql)?;
     }
+    c.commit().map_err(sql)?;
     Ok(json!({"url":url,"files":files.len()}))
 }
 
@@ -480,15 +487,7 @@ pub fn export_wts(database: &Database, group_id: i64) -> Result<Value, String> {
     )
 }
 
-fn online_backup(source: &Connection, destination_path: &Path) -> Result<(), String> {
-    let mut destination = Connection::open(destination_path).map_err(sql)?;
-    let backup = Backup::new(source, &mut destination).map_err(sql)?;
-    backup
-        .run_to_completion(256, Duration::from_millis(5), None)
-        .map_err(sql)
-}
-
-fn validate_database(connection: &Connection) -> Result<(), String> {
+pub(super) fn validate_database(connection: &Connection) -> Result<(), String> {
     let result: String = connection
         .query_row("PRAGMA quick_check", [], |row| row.get(0))
         .map_err(sql)?;
@@ -558,42 +557,6 @@ fn prune_older_database_backups(current: &Path) -> Result<(), String> {
     Ok(())
 }
 
-pub fn restore(database: &Database, backup_path: &str) -> Result<Value, String> {
-    let backup_path = PathBuf::from(backup_path);
-    if !backup_path.is_file() {
-        return Err("The selected backup file does not exist".into());
-    }
-    let target_path = database_path(database)?;
-    if backup_path == target_path {
-        return Err("Choose a backup file, not the active database".into());
-    }
-
-    let backup_source = Connection::open(&backup_path).map_err(sql)?;
-    validate_database(&backup_source)?;
-
-    let recovery_path = target_path.with_file_name(format!(
-        "loot-tracker-pre-restore-{}.db",
-        Local::now().format("%Y%m%d-%H%M%S")
-    ));
-    let current = database.connect().map_err(|error| error.to_string())?;
-    online_backup(&current, &recovery_path)?;
-    drop(current);
-
-    let mut target = database.connect().map_err(|error| error.to_string())?;
-    let restore = Backup::new(&backup_source, &mut target).map_err(sql)?;
-    restore
-        .run_to_completion(256, Duration::from_millis(5), None)
-        .map_err(sql)?;
-    drop(restore);
-    validate_database(&target)?;
-    drop(target);
-    database.migrate().map_err(|error| error.to_string())?;
-    Ok(json!({
-        "path":target_path.display().to_string(),
-        "restoredFrom":backup_path.display().to_string(),
-        "recoveryBackup":recovery_path.display().to_string()
-    }))
-}
 fn database_path(database: &Database) -> Result<PathBuf, String> {
     let c = database.connect().map_err(|e| e.to_string())?;
     let path: String = c
@@ -602,7 +565,7 @@ fn database_path(database: &Database) -> Result<PathBuf, String> {
     Ok(PathBuf::from(path))
 }
 
-pub fn start_web(database_path: PathBuf) {
+pub fn start_web(db: Database) {
     thread::spawn(move || {
         let Some((server, base_url)) = (8765..=8795).find_map(|port| {
             Server::http(("127.0.0.1", port))
@@ -611,13 +574,16 @@ pub fn start_web(database_path: PathBuf) {
         }) else {
             return;
         };
-        if let Ok(db) = Database::open(&database_path) {
-            if let Ok(c) = db.connect() {
-                let _ = c.execute(
-                    "INSERT INTO app_settings(key,value) VALUES('web_url',?1)
+        {
+            {
+                let _writer_guard = db.writer_guard();
+                if let Ok(c) = db.connect() {
+                    let _ = c.execute(
+                        "INSERT INTO app_settings(key,value) VALUES('web_url',?1)
                      ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                    [&base_url],
-                );
+                        [&base_url],
+                    );
+                }
             }
             for request in server.incoming_requests() {
                 match web_route(request.url()) {
@@ -930,7 +896,7 @@ fn sql(e: rusqlite::Error) -> String {
 mod tests {
     use super::{
         asset_response_body, auction_bytes, backup, output_directory, preferred_release_asset,
-        prune_older_database_backups, restore, version_is_newer, web_route, write_social, WebRoute,
+        prune_older_database_backups, version_is_newer, web_route, write_social, WebRoute,
     };
     use crate::infrastructure::database::Database;
     use serde_json::json;
@@ -959,7 +925,7 @@ mod tests {
     }
 
     #[test]
-    fn online_backup_and_restore_preserve_a_recovery_copy() {
+    fn online_backup_and_offline_restore_preserve_a_recovery_copy() {
         let directory = tempfile::tempdir().unwrap();
         let database = Database::open(directory.path().join("loot.db")).unwrap();
         database.migrate().unwrap();
@@ -983,8 +949,13 @@ mod tests {
             .unwrap();
         drop(connection);
 
-        let restore_result = restore(&database, backup_path).unwrap();
-        let recovery_path = restore_result["recoveryBackup"].as_str().unwrap();
+        let target = directory.path().join("loot.db");
+        let _instance = super::super::database_restore::acquire_instance(&target).unwrap();
+        super::super::database_restore::stage(&target, Path::new(backup_path), |_, _| {}).unwrap();
+        let restore_result = super::super::database_restore::apply_pending(&target)
+            .unwrap()
+            .unwrap();
+        let recovery_path = restore_result.split("Recovery backup: ").nth(1).unwrap();
         assert!(Path::new(recovery_path).is_file());
         let connection = database.connect().unwrap();
         let restored: String = connection
@@ -995,6 +966,57 @@ mod tests {
             )
             .unwrap();
         assert_eq!(restored, "before");
+    }
+
+    #[test]
+    fn staged_restore_refuses_a_canonical_backup_before_modifying_the_active_database() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::open(directory.path().join("loot.db")).unwrap();
+        database.migrate().unwrap();
+        database
+            .connect()
+            .unwrap()
+            .execute(
+                "INSERT INTO app_settings(key,value) VALUES('backup_test','current')",
+                [],
+            )
+            .unwrap();
+        let source_path = directory.path().join("canonical-copy.db");
+        let source = Database::open(&source_path).unwrap();
+        source.migrate().unwrap();
+        source
+            .connect()
+            .unwrap()
+            .execute(
+                "UPDATE log_source_identity_mode SET mode='canonical' WHERE singleton=1",
+                [],
+            )
+            .unwrap();
+        drop(source);
+        let error = super::super::database_restore::stage(
+            &directory.path().join("loot.db"),
+            &source_path,
+            |_, _| {},
+        )
+        .unwrap_err();
+        assert!(error.contains("unsupported canonical log-source mode"));
+        let unchanged: String = database
+            .connect()
+            .unwrap()
+            .query_row(
+                "SELECT value FROM app_settings WHERE key='backup_test'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(unchanged, "current");
+        assert!(!std::fs::read_dir(directory.path())
+            .unwrap()
+            .flatten()
+            .any(|entry| entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("loot-tracker-pre-restore-")));
     }
 
     #[test]

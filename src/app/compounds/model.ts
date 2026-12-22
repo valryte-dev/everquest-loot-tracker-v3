@@ -49,6 +49,48 @@ export function eligibleProjectSplits(
  }).sort((a,b)=>a.itemName.localeCompare(b.itemName)||a.addedAt.localeCompare(b.addedAt));
 }
 
+export interface ExistingSplitCandidate {
+ split:Split;
+ componentIds:string[];
+ itemId:number|null;
+ valuePp:number;
+ valueBasis:string;
+}
+
+export function existingSplitCandidates(project:CompoundProject,workspace:CompoundWorkspaceModel,splits:Split[],items:MasterItem[]):ExistingSplitCandidate[] {
+ if(project.status==="sold")return [];
+ const missing=project.components.filter(part=>part.received<part.required&&!part.sourceRef&&!part.contributors.length);
+ if(!missing.length)return [];
+ const assigned=new Set(workspace.projects.flatMap(value=>value.components).filter(part=>part.source==="split"&&part.sourceRef).map(part=>part.sourceRef));
+ const masters=new Map(items.map(item=>[normalizedItemName(item.name),item]));
+ const mastersById=new Map(items.map(item=>[item.id,item]));
+ return splits.flatMap(split=>{
+  if(assigned.has(split.key))return [];
+  const master=split.itemId!=null?mastersById.get(split.itemId):masters.get(normalizedItemName(split.itemName));
+  const itemId=split.itemId??master?.id??null;
+  const matching=missing.filter(part=>itemId!==null&&part.itemId!==null?part.itemId===itemId:normalizedItemName(part.itemName)===normalizedItemName(split.itemName));
+  if(!matching.length)return [];
+  return [{
+   split,componentIds:matching.map(part=>part.id),itemId:itemId??matching[0].itemId,
+   valuePp:split.payoutValuePp??split.marketValuePp??master?.valuePp??matching[0].valuePp,
+   valueBasis:split.payoutValuePp!=null?"Override":split.marketValuePp!=null?split.marketValueBasis||"Market":master?.valuePp!=null?"Master value":"Recipe value",
+  }];
+ }).sort((a,b)=>a.split.itemName.localeCompare(b.split.itemName)||a.split.addedAt.localeCompare(b.split.addedAt)||a.split.key.localeCompare(b.split.key));
+}
+
+export function planExistingSplitContributions(project:CompoundProject,candidates:ExistingSplitCandidate[],selected:ReadonlySet<string|number>) {
+ const replacements=new Map<string,CompoundComponent>();
+ const appliedKeys:string[]=[];
+ for(const row of candidates){
+  if(!selected.has(row.split.key)||appliedKeys.includes(row.split.key))continue;
+  const part=project.components.find(part=>row.componentIds.includes(part.id)&&!replacements.has(part.id)&&part.received<part.required&&!part.sourceRef&&!part.contributors.length);
+  if(!part)continue;
+  replacements.set(part.id,{...part,itemId:part.itemId??row.itemId,received:receivedAfterChoosingSplit(part.required,part.received),source:"split",sourceRef:row.split.key,valuePp:row.valuePp,contributors:[...row.split.attendees]});
+  appliedKeys.push(row.split.key);
+ }
+ return {project:{...project,components:project.components.map(part=>replacements.get(part.id)??part)},appliedKeys};
+}
+
 export function normalizeComponent(raw:unknown,items:MasterItem[]):CompoundComponent {
  const value=record(raw);
  const itemName=text(value.itemName,text(value.name)).trim();

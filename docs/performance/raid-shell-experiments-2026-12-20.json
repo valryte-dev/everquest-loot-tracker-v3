@@ -1,0 +1,35 @@
+{
+  "fixture": {
+    "fighters": 200,
+    "prefillEvents": 36000,
+    "burstEvents": 100000,
+    "offeredLinesPerSecond": 20000,
+    "totalDamage": 6800000,
+    "finalBacklogBytes": 0,
+    "productionWriter": "legacy",
+    "notes": "Disposable production-parser fixture; concurrent meter, momentum and global full-combat queries. All runs passed persisted oracles. The proposed weapon index was created only in a benchmark database, not migrated into the app."
+  },
+  "runs": [
+    {
+      "experiment": "bounded candidate/summary queries, no fixture weapons",
+      "withoutCharts": {"drainSeconds": 8.1702978, "maxBatchMs": 120.787, "peakBacklogBytes": 2695605},
+      "withCharts": {"drainSeconds": 11.4714057, "maxBatchMs": 128.9975, "peakBacklogBytes": 4999917, "chartSamples": 18, "meterP95Ms": 38.1439, "momentumP95Ms": 46.7197, "globalP95Ms": 196.0901}
+    },
+    {
+      "experiment": "fixture weapon loadout, experimental partial index on",
+      "withoutCharts": {"drainSeconds": 7.7424974, "maxBatchMs": 130.8694, "peakBacklogBytes": 2565177},
+      "withCharts": {"drainSeconds": 11.4124646, "maxBatchMs": 105.259, "peakBacklogBytes": 4869480, "chartSamples": 19, "meterP95Ms": 48.954, "momentumP95Ms": 36.7335, "globalP95Ms": 166.4655}
+    },
+    {
+      "experiment": "same fixture weapon loadout, experimental partial index off",
+      "withoutCharts": {"drainSeconds": 7.9065522, "maxBatchMs": 111.2351, "peakBacklogBytes": 2608650},
+      "withCharts": {"drainSeconds": 11.0082206, "maxBatchMs": 106.6556, "peakBacklogBytes": 4826007, "chartSamples": 18, "meterP95Ms": 39.5642, "momentumP95Ms": 37.523, "globalP95Ms": 169.3522}
+    },
+    {
+      "experiment": "final compact shell projection, no experimental index",
+      "withoutCharts": {"drainSeconds": 8.1437548, "maxBatchMs": 100.8737, "peakBacklogBytes": 2739087},
+      "withCharts": {"drainSeconds": 11.3361392, "maxBatchMs": 130.5432, "peakBacklogBytes": 4826007, "chartSamples": 18, "meterP95Ms": 44.8164, "momentumP95Ms": 88.6964, "globalP95Ms": 165.3311},
+      "postDrainAlternatingReadMs": {"full": [107.1038, 106.0141, 106.2165, 84.2896, 83.7996, 88.3965], "shell": [61.6862, 61.5355, 60.8297, 61.8302, 61.103, 59.7036]}
+    }
+  ]
+}

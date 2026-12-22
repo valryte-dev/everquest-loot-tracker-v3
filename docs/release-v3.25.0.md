@@ -1,0 +1,11 @@
+# EverQuest Loot Tracker v3.25.0
+
+- **Raid performance:** The live log watcher processes bounded batches with a reusable SQLite writer. Historical reconciliation yields to live combat chart requests during heavy traffic, without advancing cursors before data is committed.
+- **Live combat:** A bounded in-memory model shares committed damage, momentum, recent DPS and weapon information across visible charts. Cache-backed fights update their focused graphs up to four times per second; large or incompatible fights retain the authoritative SQL fallback. Historical detail and proc/DoT accounting are preserved.
+- **Stress testing:** A disposable 200-fighter raid with 600,000 hits offered at 20,000 lines/sec, plus concurrent historical work, retained every hit with no final backlog. Backend append-to-chart p95 was approximately 308 ms for the damage meter, 309 ms for momentum and 531 ms for the full fight summary. Actual UI timing depends on the machine and workload.
+- **Diagnostics:** System now includes ingestion throughput, committed log backlog, writer contention and visible chart timing diagnostics, with a Discord-friendly copy summary for troubleshooting.
+- **Database safety:** Restore is staged and applied during restart with a validated recovery snapshot. Interrupted restores are recoverable; new migrations are additive through schema 68. No new automatic retention policy is introduced.
+- **Quakes and timers:** Track observed server quakes and share their information through the optional Discord timer integration. Timer and quest attribution fixes improve live recognition.
+- **Compounds and characters:** Add eligible existing split items directly to compound projects; recipe readiness identifies characters holding all required materials. Interface errors are isolated to the affected page.
+
+The compatibility path remains available for live combat (`ELT_LIVE_COMBAT_MODEL=0`); experimental unified historical ingestion and canonical writer identity cutover are not enabled automatically. The full overnight endurance test and real-world raid rendering measurements remain separate acceptance gates. The separately hosted Discord bot is not included in these desktop installers.

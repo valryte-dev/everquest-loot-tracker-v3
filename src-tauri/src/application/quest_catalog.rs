@@ -20,19 +20,21 @@ pub struct QuestUsage {
 
 #[derive(Default)]
 pub struct QuestUsageIndex {
-    by_item_id: HashMap<i64, Vec<QuestUsage>>,
+    by_item_id: HashMap<i64, HashMap<String, Vec<QuestUsage>>>,
     by_item_name: HashMap<String, Vec<QuestUsage>>,
 }
 
 impl QuestUsageIndex {
     pub fn lookup(&self, item_id: Option<i64>, item_name: &str) -> Vec<QuestUsage> {
-        if let Some(usages) = item_id.and_then(|id| self.by_item_id.get(&id)) {
+        let name = item_name.trim().to_lowercase();
+        // A legacy market alias can point a different item at the same ID.
+        if let Some(usages) = item_id
+            .and_then(|id| self.by_item_id.get(&id))
+            .and_then(|names| names.get(&name))
+        {
             return usages.clone();
         }
-        self.by_item_name
-            .get(&item_name.trim().to_lowercase())
-            .cloned()
-            .unwrap_or_default()
+        self.by_item_name.get(&name).cloned().unwrap_or_default()
     }
 }
 
@@ -69,18 +71,17 @@ pub fn usage_index(connection: &Connection) -> Result<QuestUsageIndex, String> {
         .map_err(|error| error.to_string())?;
     for row in rows {
         let (item_id, item_name, usage) = row.map_err(|error| error.to_string())?;
+        let name = item_name.trim().to_lowercase();
         if let Some(item_id) = item_id {
             index
                 .by_item_id
                 .entry(item_id)
                 .or_default()
+                .entry(name.clone())
+                .or_default()
                 .push(usage.clone());
         }
-        index
-            .by_item_name
-            .entry(item_name.trim().to_lowercase())
-            .or_default()
-            .push(usage);
+        index.by_item_name.entry(name).or_default().push(usage);
     }
     Ok(index)
 }
@@ -90,12 +91,12 @@ pub fn snapshot(connection: &Connection) -> Result<Vec<Value>, String> {
         .prepare(
             "SELECT e.id,e.category,e.class_name,e.quest_name,e.reward_item_id,e.reward_name,
                     e.reward_icon_id,e.slot,e.faction,e.note,e.source_url,
-                    c.id,c.item_id,c.item_name,c.icon_id,c.quantity,
+                    c.id,m.item_id,c.item_name,c.icon_id,c.quantity,
                     rv.value_pp,rv.value_basis,COALESCE(rv.sample_count,0)
              FROM quest_catalog_entries e
              JOIN quest_catalog_components c ON c.quest_entry_id=e.id
-             LEFT JOIN item_name_resolutions ni ON ni.item_name=c.item_name COLLATE NOCASE
-             LEFT JOIN resolved_item_values rv ON rv.item_id=COALESCE(c.item_id,ni.item_id)
+             LEFT JOIN master_items m ON m.item_name=c.item_name COLLATE NOCASE
+             LEFT JOIN resolved_item_values rv ON rv.item_id=m.item_id
              ORDER BY e.category,e.class_name,e.quest_name,e.slot,c.item_name COLLATE NOCASE",
         )
         .map_err(|error| error.to_string())?;
@@ -132,6 +133,42 @@ pub fn snapshot(connection: &Connection) -> Result<Vec<Value>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::infrastructure::database::Database;
+
+    #[test]
+    fn red_throne_collision_does_not_resolve_or_count_as_the_epic_coin() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = Database::open(directory.path().join("loot.db")).unwrap();
+        database.migrate().unwrap();
+        let connection = database.connect().unwrap();
+        connection
+            .execute_batch(
+                "INSERT INTO master_items(item_id,item_name,source)
+                    VALUES(24554,'A Red Throne','inventory');
+                 INSERT INTO item_market_values(server,source_item_id,transaction_type,item_name,last_seen,average_60d_pp,count_60d,fetched_at)
+                    VALUES('Green',24554,0,'Worn Dark Metal Coin','Today',1,1,CURRENT_TIMESTAMP);
+                 UPDATE quest_catalog_components SET item_id=24554
+                    WHERE item_name='Worn Dark Metal Coin';",
+            )
+            .unwrap();
+        Database::refresh_item_values(&connection).unwrap();
+
+        let bad_aliases: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM item_name_resolutions WHERE item_name='Worn Dark Metal Coin'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(bad_aliases, 0);
+        let rows = snapshot(&connection).unwrap();
+        let coins: Vec<_> = rows
+            .iter()
+            .filter(|row| row["itemName"] == "Worn Dark Metal Coin")
+            .collect();
+        assert_eq!(coins.len(), 2);
+        assert!(coins.iter().all(|coin| coin["itemId"].is_null()));
+    }
 
     #[test]
     fn quest_usage_prefers_canonical_item_id_and_falls_back_to_name() {
@@ -148,10 +185,13 @@ mod tests {
                  );
                  INSERT INTO quest_catalog_entries VALUES
                     (1,'epic','Druid','Druid Epic','Nature Walker''s Scimitar','','','https://example/epic',100,700),
-                    (2,'plane_of_sky','Monk','Monk Test','Sky Reward','','','https://example/sky',NULL,NULL);
+                    (2,'plane_of_sky','Monk','Monk Test','Sky Reward','','','https://example/sky',NULL,NULL),
+                    (3,'epic','Ranger','Ranger Epic','Swiftwind','','','https://example/ranger',NULL,NULL);
                  INSERT INTO quest_catalog_components VALUES
                     (42,'Jade Reaver',1),
-                    (NULL,'Jade Reaver',2);",
+                    (NULL,'Jade Reaver',2),
+                    (24554,'Worn Dark Metal Coin',1),
+                    (24554,'Worn Dark Metal Coin',3);",
             )
             .unwrap();
 
@@ -162,5 +202,7 @@ mod tests {
         assert_eq!(matches[0].reward_icon_id, Some(700));
         assert_eq!(index.lookup(None, "  jade reaver ").len(), 2);
         assert_eq!(index.lookup(None, "Unrelated Item").len(), 0);
+        assert!(index.lookup(Some(24554), "A Red Throne").is_empty());
+        assert_eq!(index.lookup(Some(24554), "Worn Dark Metal Coin").len(), 2);
     }
 }

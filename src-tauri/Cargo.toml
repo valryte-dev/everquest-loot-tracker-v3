@@ -1,6 +1,6 @@
 [package]
 name = "everquest-loot-tracker"
-version = "3.24.0"
+version = "3.25.0"
 description = "Cross-platform EverQuest loot and split tracker"
 authors = ["Loot Tracker Team"]
 edition = "2021"
@@ -35,6 +35,9 @@ semver = "1"
 keyring = { version = "4.2.0", features = ["v1"] }
 sha2 = "0.10"
 rand = "0.9"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 tempfile = "3"

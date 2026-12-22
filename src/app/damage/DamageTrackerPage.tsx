@@ -1,10 +1,11 @@
-import {useEffect,useMemo,useRef,useState} from "react";
+import {memo,useCallback,useEffect,useMemo,useRef,useState} from "react";
+import {useLiveEncounterQuery} from "./useLiveEncounterQuery";
 import {totalIncomingDps} from "./DamageIncomingBars";
 import {listen} from "@tauri-apps/api/event";
 import type {AppSnapshot,ClericHealCall,DamageEncounter,DamageEncounterDetail,DamageEvent,DamageParticipant,DamageSpellMetric,GuildSlowCall} from "../../shared/contracts";
-import {getDamageEncounterDetails,getDamageEncounterTelemetry,saveClericHealReplay,saveDamageReplay} from "../../shared/backend";
+import {getDamageEncounterDetails,getDamageMomentumSnapshot,saveClericHealReplay,saveDamageReplay} from "../../shared/backend";
 import {DataTable,IconButton,Modal,when,type Column} from "../ui";
-import {buildClericChainTimeline,buildDamageBurstSeries,buildLiveDpsSeries,dpsMomentum,latestHealChainBoundary,discordHealChainSummary,selectLiveEncounters,sortLiveEncountersByPlayerTarget,preferredDamageTargetId,stabilizeEncounterArchive} from "./model";
+import {buildClericChainTimeline,buildDamageBurstSeries,buildLiveDpsSeries,dpsMomentum,latestHealChainBoundary,discordHealChainSummary,selectLiveEncounters,sortLiveEncountersByPlayerTarget,preferredDamageTargetId,stabilizeEncounterArchive,observeLiveFightRows,type ObservedFight} from "./model";
 import {closeCurrentFightWindow,DamageMeterPanel,openCurrentFightWindow} from "./DamageMeterWindow";
 import {damageComposition,formatCombatClock,participantCombatSeconds,playerSpellMetrics,rankMobsByPerformance,summarizeSpellMetrics,type MobPerformanceRanking} from "./meterModel";
 import {describeActiveDot,describeDamageEvent,describeSpellMetric,type DamageSourceExplanation} from "./damageSources";
@@ -15,6 +16,7 @@ import {buildClericChainEncounters,refreshClericChainEncounterStatuses} from "./
 import {copyFightPanelAsPng} from "./copyFightImage";
 import {FightTargetCorrection} from "./FightTargetCorrection";
 import {DamageAttackAnalytics} from "./DamageAttackAnalytics";
+import {useChartFrameTelemetry} from "./chartTelemetry";
 
 const time=(v:string)=>{const parsed=Date.parse(v.includes("T")?v:v.replace(" ","T"));return Number.isFinite(parsed)?parsed:0};
 const seconds=(r:DamageEncounter)=>Math.max(0,Math.round((time(r.lastDamageAt)-time(r.startedAt))/1000));
@@ -28,7 +30,7 @@ const result=(v:DamageEncounter["outcome"])=>({active:"Open",slain:"Slain",playe
 const filename=(v:string)=>v.split(/[\\/]/).pop()||v;
 type DamageScanProgress={completed:number;total:number;currentFile:string;inserted:number;done:boolean};
 
-export function DamageTrackerPage({data,run}:{data:AppSnapshot;run:(a:string,p?:Record<string,unknown>)=>Promise<unknown>}){
+export const DamageTrackerPage=memo(function DamageTrackerPage({data,run}:{data:AppSnapshot;run:(a:string,p?:Record<string,unknown>)=>Promise<unknown>}){
  const[detail,setDetail]=useState<DamageEncounterDetail|null>(null),[loading,setLoading]=useState<number|null>(null),[saving,setSaving]=useState<number|null>(null),[closing,setClosing]=useState<number|null>(null),[protecting,setProtecting]=useState<number|null>(null),[saved,setSaved]=useState(""),[error,setError]=useState(""),[scanning,setScanning]=useState(false),[scanProgress,setScanProgress]=useState<DamageScanProgress|null>(null);
  const[liveView,setLiveView]=useState<"compact"|"detail">(()=>["detail","previous"].includes(localStorage.getItem("damage-live-view")||"")?"detail":"compact");
  const[meterPlacement,setMeterPlacement]=useState<"docked"|"window">(()=>localStorage.getItem("damage-fight-placement")==="window"?"window":"docked");
@@ -40,7 +42,7 @@ export function DamageTrackerPage({data,run}:{data:AppSnapshot;run:(a:string,p?:
  const summary=useMemo(()=>rows.reduce((s,r)=>({damage:s.damage+r.totalDamage,myDamage:s.myDamage+ownDamage(r),hits:s.hits+r.hitCount,duration:s.duration+seconds(r),procs:s.procs+(r.procCount||0),dot:s.dot+(r.dotDamage||0)}),{damage:0,myDamage:0,hits:0,duration:0,procs:0,dot:0}),[rows]);
  const largest=useMemo(()=>[...archiveRows].sort((a,b)=>b.totalDamage-a.totalDamage)[0],[archiveRows]);
  const mobRankings=useMemo(()=>rankMobsByPerformance(archiveRows),[archiveRows]),ranked=mobRankings.byDamage,rankedDps=mobRankings.byDps,max=Math.max(1,...ranked.map(r=>r.damage)),maxDps=Math.max(1,...rankedDps.map(r=>r.dps));
- const columns:Column<DamageEncounter>[]=[
+ const columns=useMemo<Column<DamageEncounter>[]>(()=>[
   {key:"time",label:"Engaged",value:r=>r.startedAt,render:r=>when(r.startedAt)},
   {key:"mob",label:"Mob",value:r=>r.mobName,render:r=><strong>{r.mobName}</strong>},
   {key:"character",label:"Character",value:r=>r.character},
@@ -55,11 +57,11 @@ export function DamageTrackerPage({data,run}:{data:AppSnapshot;run:(a:string,p?:
   {key:"mix",label:"Melee / Direct / DoT",value:r=>`${r.meleeDamage} ${r.spellDamage}`,render:r=><Mix row={r}/>},
   {key:"outcome",label:"Outcome",value:r=>result(r.outcome),render:r=><span className={`damage-outcome ${r.outcome}`}>{result(r.outcome)}</span>}
   ,{key:"protected",label:"Keep",value:r=>r.isProtected?"Protected":"Normal",render:r=>r.isProtected?<span className="pill success">Protected</span>:<span className="pill">Normal</span>}
- ];
- const open=async(r:DamageEncounter)=>{setLoading(r.id);setError("");try{setDetail(await getDamageEncounterDetails(r.id))}catch(e){setError(String(e))}finally{setLoading(null)}};
- const saveReplay=async(r:DamageEncounter)=>{setSaving(r.id);setSaved("");setError("");try{const file=await saveDamageReplay(r.id);setSaved(`Saved ${file.fileName} to ${file.path}`)}catch(reason){setError(String(reason))}finally{setSaving(null)}};
- const closeFight=async(r:DamageEncounter)=>{setClosing(r.id);setError("");try{await run("damageTracker.close",{id:r.id})}catch(reason){setError(String(reason))}finally{setClosing(null)}};
- const protectFight=async(r:DamageEncounter)=>{setProtecting(r.id);setError("");try{await run("database.fightProtection",{id:r.id,protected:!r.isProtected})}catch(reason){setError(String(reason))}finally{setProtecting(null)}};
+ ],[]);
+ const open=useCallback(async(r:DamageEncounter)=>{setLoading(r.id);setError("");try{setDetail(await getDamageEncounterDetails(r.id))}catch(e){setError(String(e))}finally{setLoading(null)}},[]);
+ const saveReplay=useCallback(async(r:DamageEncounter)=>{setSaving(r.id);setSaved("");setError("");try{const file=await saveDamageReplay(r.id);setSaved(`Saved ${file.fileName} to ${file.path}`)}catch(reason){setError(String(reason))}finally{setSaving(null)}},[]);
+ const closeFight=useCallback(async(r:DamageEncounter)=>{setClosing(r.id);setError("");try{await run("damageTracker.close",{id:r.id})}catch(reason){setError(String(reason))}finally{setClosing(null)}},[run]);
+ const protectFight=useCallback(async(r:DamageEncounter)=>{setProtecting(r.id);setError("");try{await run("database.fightProtection",{id:r.id,protected:!r.isProtected})}catch(reason){setError(String(reason))}finally{setProtecting(null)}},[run]);
  useEffect(()=>{if(!("__TAURI_INTERNALS__" in window))return;let stop:(()=>void)|undefined;void listen<DamageScanProgress>("damage-rescan-progress",event=>setScanProgress(event.payload)).then(unlisten=>stop=unlisten);return()=>stop?.()},[]);
  useEffect(()=>{if(meterPlacement!=="window")return;void openCurrentFightWindow().catch(reason=>setError(String(reason)));let stop:(()=>void)|undefined;if("__TAURI_INTERNALS__" in window)void listen("current-fight-window-closed",()=>{setMeterPlacement("docked");localStorage.setItem("damage-fight-placement","docked")}).then(unlisten=>stop=unlisten);return()=>stop?.()},[meterPlacement]);
  const scan=async()=>{setScanProgress(null);setScanning(true);try{await run("damageTracker.rescan")}finally{setScanning(false)}};
@@ -80,7 +82,7 @@ export function DamageTrackerPage({data,run}:{data:AppSnapshot;run:(a:string,p?:
   <RecordedEncountersPanel rows={archiveRows} columns={columns} scanning={scanning} loading={loading} saving={saving} closing={closing} protecting={protecting} lastScanAt={data.settings.damage_tracker_last_scan_at} openDetails={open} saveReplay={saveReplay} closeFight={closeFight} protectFight={protectFight}/>
   {detail&&<Details row={detail} close={()=>setDetail(null)}/>}
  </>;
-}
+});
 
 function usePanelDisclosure(id:string,defaultOpen=true){
  const key="damage-panel-"+id;
@@ -105,14 +107,14 @@ function DamageAnalyticsPanel({ranked,rankedDps,max,maxDps,attackTypes}:{ranked:
  const {open,toggle}=usePanelDisclosure("analytics");
  return <section className={"damage-overview damage-inline-overview"+(open?" open":"")}><article className="card"><header><div><h2>Top mobs by damage</h2><p>Combined damage across all encounters.</p></div><PanelCollapseButton open={open} toggle={toggle} label="historical damage analytics"/></header>{open&&(ranked.length?<div className="damage-ranking">{ranked.map((row,index)=><div key={row.mob}><b>{index+1}</b><span title={row.mob}>{row.mob}<small>{row.count} encounter{row.count===1?"":"s"}</small></span><i><em style={{width:`${row.damage/max*100}%`}}/></i><strong>{num(row.damage)}</strong></div>)}</div>:<div className="damage-empty">No combat damage discovered yet.</div>)}</article>{open&&<><article className="card"><header><div><h2>Top mobs by DPS</h2><p>Weighted DPS across combined encounter time.</p></div></header>{rankedDps.length?<div className="damage-ranking damage-dps-ranking">{rankedDps.map((row,index)=><div key={row.mob}><b>{index+1}</b><span title={row.mob}>{row.mob}<small>{row.count} encounter{row.count===1?"":"s"} / {elapsed(row.durationSeconds)}</small></span><i><em style={{width:`${row.dps/maxDps*100}%`}}/></i><strong>{row.dps.toFixed(1)} DPS</strong></div>)}</div>:<div className="damage-empty">No encounter DPS discovered yet.</div>}</article><DamageAttackAnalytics metrics={attackTypes}/></>}</section>;
 }
-function RecordedEncountersPanel({rows,columns,scanning,loading,saving,closing,protecting,lastScanAt,openDetails,saveReplay,closeFight,protectFight}:{rows:DamageEncounter[];columns:Column<DamageEncounter>[];scanning:boolean;loading:number|null;saving:number|null;closing:number|null;protecting:number|null;lastScanAt?:string;openDetails:(row:DamageEncounter)=>void;saveReplay:(row:DamageEncounter)=>void;closeFight:(row:DamageEncounter)=>void;protectFight:(row:DamageEncounter)=>void}){
+const RecordedEncountersPanel=memo(function RecordedEncountersPanel({rows,columns,scanning,loading,saving,closing,protecting,lastScanAt,openDetails,saveReplay,closeFight,protectFight}:{rows:DamageEncounter[];columns:Column<DamageEncounter>[];scanning:boolean;loading:number|null;saving:number|null;closing:number|null;protecting:number|null;lastScanAt?:string;openDetails:(row:DamageEncounter)=>void;saveReplay:(row:DamageEncounter)=>void;closeFight:(row:DamageEncounter)=>void;protectFight:(row:DamageEncounter)=>void}){
  const {open,toggle}=usePanelDisclosure("recorded-encounters");
 
  return <section className={"card damage-recorded-panel"+(open?" open":"")}>
   <header><div><h2>Recorded encounters</h2><p>The newest 5,000 encounters are loaded for filtering and sorting; the lifetime total above is uncapped.</p></div><div className="damage-recorded-status"><small>{lastScanAt?`Last scan ${when(lastScanAt)}`:"Initial scan pending"}</small><PanelCollapseButton open={open} toggle={toggle} label="recorded encounters"/></div></header>
   {open&&<DataTable rows={rows} columns={columns} rowKey={row=>row.id} empty={scanning?"Scanning all logs...":"No damage encounters found yet."} actions={row=><>{row.outcome==="active"&&<IconButton icon="close" label={`Close ${row.mobName} encounter`} disabled={closing===row.id} onClick={()=>closeFight(row)}/>}<IconButton icon="pin" className={row.isProtected?"active":""} label={row.outcome==="active"?"Close this fight before protecting it":row.isProtected?`Allow ${row.mobName} to be purged`:`Protect ${row.mobName} from database purges`} disabled={protecting===row.id||row.outcome==="active"} onClick={()=>protectFight(row)}/><IconButton icon="save" label={`Save ${row.mobName} for training replay`} disabled={saving===row.id} onClick={()=>saveReplay(row)}/><IconButton icon="external" label={`View ${row.mobName} encounter`} disabled={loading===row.id} onClick={()=>openDetails(row)}/></>}/>}
  </section>;
-}
+});
 function CurrentPlayer({character,loadout}:{character?:string;loadout?:AppSnapshot["currentWeaponLoadout"]}){
  const {open,toggle}=usePanelDisclosure("current-player");
  return <section className={"damage-current-player"+(open?" open":"")}><div className="damage-current-heading"><span className="eyebrow">Current player</span><strong>{character||"Waiting for an active character"}</strong><PanelCollapseButton open={open} toggle={toggle} label="current player and weapon snapshot"/></div>{open&&<><div><span>Last known primary</span><strong>{loadout?.primary||"Empty / unknown"}</strong></div><div><span>Last known secondary</span><strong>{loadout?.secondary||"Empty / unknown"}</strong></div>{loadout?.capturedAt&&<small>Inventory snapshot captured {when(loadout.capturedAt)} - may be stale</small>}</>}</section>;
@@ -189,16 +191,17 @@ function ClericChainPanel({calls,slowCalls,encounters,activeCharacter,settings,c
 
 function LiveFightArea({rows,activeCharacter,preferredTargetId,view,undocked,run,open}:{rows:DamageEncounter[];activeCharacter?:string;preferredTargetId?:number;view:"compact"|"detail";undocked:boolean;run:(a:string,p?:Record<string,unknown>)=>Promise<unknown>;open:(row:DamageEncounter)=>void}){
  const[now,setNow]=useState(Date.now()),[pinned,setPinned]=useState<number[]>([]),[closed,setClosed]=useState<number[]>([]),[preferred,setPreferred]=useState<number|undefined>(preferredTargetId);
- const observed=useRef(new Map<number,{signature:string;seenAt:number}>()),initialized=useRef(false);
+ const[observed,setObserved]=useState<Map<number,ObservedFight>>(()=>new Map());
  useEffect(()=>{const timer=window.setInterval(()=>setNow(Date.now()),1000);return()=>window.clearInterval(timer)},[]);
  useEffect(()=>setPreferred(preferredTargetId),[preferredTargetId,activeCharacter]);
- useEffect(()=>{const stamp=Date.now(),initial=!initialized.current;rows.forEach(row=>{const signature=row.hitCount+":"+row.totalDamage+":"+(row.incomingHitCount||0)+":"+(row.incomingDamage||0)+":"+row.lastDamageAt+":"+(row.trackedSpells?.[0]?.id||0),prior=observed.current.get(row.id);if(!prior||prior.signature!==signature){const logAge=Math.abs(stamp-time(row.lastDamageAt));observed.current.set(row.id,{signature,seenAt:prior||!initial||logAge<=30000?stamp:0})}});initialized.current=true},[rows]);
- const recent=useMemo(()=>selectLiveEncounters(rows,activeCharacter,new Map([...observed.current].map(([id,value])=>[id,value.seenAt])),now,closed),[rows,activeCharacter,now,closed]);
+ useEffect(()=>{setObserved(previous=>observeLiveFightRows(rows,previous,Date.now()))},[rows]);
+ const recent=useMemo(()=>selectLiveEncounters(rows,activeCharacter,new Map([...observed].map(([id,value])=>[id,value.seenAt])),now,closed),[rows,observed,activeCharacter,now,closed]);
  const effectivePreferred=recent.some(row=>row.id===preferred)?preferred:undefined;
  const live=useMemo(()=>sortLiveEncountersByPlayerTarget(recent,activeCharacter,effectivePreferred),[recent,activeCharacter,effectivePreferred]);
  const cards=useMemo(()=>{const found:DamageEncounter[]=[...live];pinned.forEach(id=>{const row=rows.find(r=>r.id===id);if(row&&!closed.includes(id)&&!found.some(value=>value.id===id))found.push(row)});return sortLiveEncountersByPlayerTarget(found,activeCharacter,effectivePreferred)},[live,pinned,rows,closed,activeCharacter,effectivePreferred]);
+ useChartFrameTelemetry("damage-page",cards.length>0&&!undocked);
  const selectTarget=(id?:number)=>{if(!activeCharacter)return;setPreferred(id);void run("damageTracker.target",{character:activeCharacter,...(id?{id}:{})})};
- return cards.length?<><section className="damage-target-selector" aria-label="Choose current fight"><div><span>Current fight</span><strong>{effectivePreferred?live.find(row=>row.id===effectivePreferred)?.mobName:"Automatic"}</strong><small>{effectivePreferred?"Locked for this character":"Best target inferred from combat"}</small></div><button className={!effectivePreferred?"active":""} aria-pressed={!effectivePreferred} onClick={()=>selectTarget()}>Auto</button>{live.map((row,index)=><button key={row.id} className={row.id===effectivePreferred?"active":""} aria-pressed={row.id===effectivePreferred} onClick={()=>selectTarget(row.id)} title={`Use ${row.mobName} as the current target`}><i aria-hidden="true"/><span>{row.mobName}</span><small>{row.id===effectivePreferred?"Locked":index===0?"Suggested":"Engaged"} · {num(ownDamage(row))} mine</small></button>)}</section>{undocked?<UndockedFightSummary row={cards[0]} now={now}/>:<section className="damage-live-stack" aria-label="Live fights">{cards.map(row=><LiveFight key={row.id} row={row} now={now} seenAt={observed.current.get(row.id)?.seenAt||now} view={view} meterDocked newest={live.some(value=>value.id===row.id)} pinned={pinned.includes(row.id)} pin={()=>setPinned(ids=>ids.includes(row.id)?ids:[...ids,row.id])} unpin={()=>setPinned(ids=>ids.filter(id=>id!==row.id))} close={()=>{setPinned(ids=>ids.filter(id=>id!==row.id));setClosed(ids=>ids.includes(row.id)?ids:[...ids,row.id])}} open={()=>open(row)} run={run} targetSuggestions={cards}/>)}</section>}</>:null;
+ return cards.length?<><section className="damage-target-selector" aria-label="Choose current fight"><div><span>Current fight</span><strong>{effectivePreferred?live.find(row=>row.id===effectivePreferred)?.mobName:"Automatic"}</strong><small>{effectivePreferred?"Locked for this character":"Best target inferred from combat"}</small></div><button className={!effectivePreferred?"active":""} aria-pressed={!effectivePreferred} onClick={()=>selectTarget()}>Auto</button>{live.map((row,index)=><button key={row.id} className={row.id===effectivePreferred?"active":""} aria-pressed={row.id===effectivePreferred} onClick={()=>selectTarget(row.id)} title={`Use ${row.mobName} as the current target`}><i aria-hidden="true"/><span>{row.mobName}</span><small>{row.id===effectivePreferred?"Locked":index===0?"Suggested":"Engaged"} · {num(ownDamage(row))} mine</small></button>)}</section>{undocked?<UndockedFightSummary row={cards[0]} now={now}/>:<section className="damage-live-stack" aria-label="Live fights">{cards.map(row=><LiveFight key={row.id} row={row} now={now} seenAt={observed.get(row.id)?.seenAt||now} view={view} meterDocked newest={live.some(value=>value.id===row.id)} pinned={pinned.includes(row.id)} pin={()=>setPinned(ids=>ids.includes(row.id)?ids:[...ids,row.id])} unpin={()=>setPinned(ids=>ids.filter(id=>id!==row.id))} close={()=>{setPinned(ids=>ids.filter(id=>id!==row.id));setClosed(ids=>ids.includes(row.id)?ids:[...ids,row.id])}} open={()=>open(row)} run={run} targetSuggestions={cards}/>)}</section>}</>:null;
 }
 function UndockedFightSummary({row,now}:{row:DamageEncounter;now:number}){
  const duration=row.outcome==="active"?Math.max(1,Math.floor((now-time(row.startedAt))/1000)):Math.max(1,seconds(row));
@@ -260,14 +263,10 @@ function ActiveDotsPanel({row,now}:{row:DamageEncounter;now:number}){
 }
 
 function LiveTelemetry({row,duration}:{row:DamageEncounter;duration:number}){
- const[events,setEvents]=useState<DamageEvent[]>([]);
- useEffect(()=>{
-  let cancelled=false;
-  const timer=window.setTimeout(()=>getDamageEncounterTelemetry(row.id).then(value=>{if(!cancelled)setEvents(value)}).catch(()=>{}),250);
-  return()=>{cancelled=true;window.clearTimeout(timer)};
- },[row.id,row.hitCount,row.lastDamageAt]);
- const series=useMemo(()=>buildLiveDpsSeries(events,row.character,row.startedAt,duration),[events,row.character,row.startedAt,duration]);
- const bursts=useMemo(()=>buildDamageBurstSeries(events,row.character,row.startedAt,duration),[events,row.character,row.startedAt,duration]);
+ const events=useLiveEncounterQuery(row.id,`${row.hitCount}:${row.totalDamage}:${row.lastDamageAt}:${row.outcome}`,true,row.outcome==="active"&&row.liveChartCached?250:row.players.length>=40?500:250,getDamageMomentumSnapshot,row.outcome==="active")||[];
+ const chartDuration=Math.max(duration,Math.ceil((time(events.at(-1)?.happenedAt||row.startedAt)-time(row.startedAt))/1000));
+ const series=useMemo(()=>buildLiveDpsSeries(events,row.character,row.startedAt,chartDuration),[events,row.character,row.startedAt,chartDuration]);
+ const bursts=useMemo(()=>buildDamageBurstSeries(events,row.character,row.startedAt,chartDuration),[events,row.character,row.startedAt,chartDuration]);
  const groupPeak=Math.max(0,...series.map(point=>point.group)),myPeak=Math.max(0,...series.map(point=>point.me)),burstPeak=Math.max(1,...bursts.map(point=>point.group)),latestBurst=bursts.at(-1)||{group:0,me:0},scale=Math.max(1,groupPeak,myPeak);
  const w=820,h=132,l=42,r=14,t=16,b=23,pw=w-l-r,ph=h-t-b;
  const x=(index:number)=>l+(series.length<=1?0:index/(series.length-1))*pw,y=(value:number)=>t+ph-value/scale*ph;

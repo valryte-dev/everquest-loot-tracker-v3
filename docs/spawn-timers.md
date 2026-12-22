@@ -33,6 +33,8 @@ The snapshot also imports EqTool's public PigParse roll-timer feed for the serve
 
 Global timer cards display their source and observation time so the calculation remains auditable.
 
+**Last known quake** is based on the latest confirmed start broadcast in the active server's logs. The recent history keeps warnings (including the shelter messages) separate from the start; a warning never replaces the confirmed timestamp. The main ingestion pipeline records these events by server and timestamp, so overlapping character logs do not duplicate them. The panel shows up to 12 starts and 12 warnings. This does not change the existing Ring 8 forecast.
+
 ## Surfaces
 
 - The dedicated page shows complete local timer details and a separate server-wide section.

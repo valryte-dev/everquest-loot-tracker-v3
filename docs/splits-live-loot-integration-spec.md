@@ -554,6 +554,12 @@ The brief export contains only the canonical player names and their potential to
 
 Only held contributions appear in this export. Pending and completed payouts remain in their respective lifecycle views. Output is capped below Discord's 2,000-character message limit and states when additional details were omitted.
 
+## Compound project split contributions
+
+The **Add Existing Split** action beside **+ Contribution** lists only held split records that match an unassigned, missing recipe unit and are not already linked to another project component. Select one or more records to fill existing rows without changing required quantities. Each split key represents one physical item, preserves its original participants and effective value (including a zero override), and cannot fill multiple units. Oversubscribed selections are rejected before saving. The existing compound save path persists the updated workspace in one operation; original held split records remain unchanged until the compound is sold.
+
+Character recipe readiness uses the same saved-template normalizer as the Compound editor. Both older string-based recipes and structured components with explicit required quantities are supported. A saved recipe does not change inventory or project state when it is displayed.
+
 ## Pasted sold-list reconciliation
 
 The Phase 1 Splits view includes a collapsible reconciler for sale reports received as plain text. It accepts one sale per line in `price - item` form, with flexible dash, colon, or whitespace delimiters.

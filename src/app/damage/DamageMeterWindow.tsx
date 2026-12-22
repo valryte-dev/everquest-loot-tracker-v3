@@ -2,15 +2,17 @@ import {useCallback,useEffect,useMemo,useRef,useState} from "react";
 import {emit,listen} from "@tauri-apps/api/event";
 import {getCurrentWindow} from "@tauri-apps/api/window";
 import {WebviewWindow} from "@tauri-apps/api/webviewWindow";
-import type {DamageEncounter,DamageEncounterDetail,GlobalStatusSnapshot} from "../../shared/contracts";
-import {getDamageEncounterDetails,getGlobalStatus} from "../../shared/backend";
-import {formatCombatClock,participantCombatSeconds,playerSpellMetrics,rankIncomingTargets,rankMeterPlayers,summarizeEncounterPlayerEffects,summarizePlayerEffects} from "./meterModel";
+import type {DamageEncounter,GlobalStatusSnapshot} from "../../shared/contracts";
+import {getDamageMeterSnapshot,getGlobalStatus} from "../../shared/backend";
+import {formatCombatClock,groupPlayerSpellMetrics,participantCombatSeconds,rankIncomingTargets,rankMeterPlayers,summarizeMeterPlayerEffects,summarizePlayerEffects} from "./meterModel";
+import {useLiveEncounterQuery} from "./useLiveEncounterQuery";
 import {focusedDamageEncounter,sortLiveEncountersByPlayerTarget} from "./model";
 import {calculateProcDps,DamageFighterBars,spellEffectTitle,type DamageFighterBarRow} from "./DamageFighterBars";
 import {DamageIncomingBars,IncomingDamageTotal} from "./DamageIncomingBars";
 import {DamageProcSpellStack} from "./DamageProcSpellStack";
 import {DamageTrendCharts} from "./DamageTrendCharts";
 import {DamageUltraCompactMeter} from "./DamageUltraCompactMeter";
+import {useChartFrameTelemetry} from "./chartTelemetry";
 
 const isDesktop=()=>"__TAURI_INTERNALS__" in window;
 const stamp=(value:string)=>Date.parse(value.includes("T")?value:value.replace(" ","T"));
@@ -69,7 +71,7 @@ export function DamageMeterWindow({focusCurrent=false}:{focusCurrent?:boolean}){
  const[onTop,setOnTop]=useState(true),[retainedFightId,setRetainedFightId]=useState<number>();
  const[popoutView,setPopoutView]=useState<DamagePopoutView>(()=>focusCurrent?currentFightView():"full");
  const[activity,setActivity]=useState<Map<number,Activity>>(()=>new Map());
- const refreshing=useRef(false),refreshQueued=useRef(false),refreshTimer=useRef<number|undefined>(undefined);
+ const refreshing=useRef(false),refreshQueued=useRef(false),refreshTimer=useRef<number|undefined>(undefined),fastSummary=useRef(false);
  const refresh=useCallback(async()=>{
   refreshQueued.current=true;
   if(refreshing.current)return;
@@ -78,17 +80,18 @@ export function DamageMeterWindow({focusCurrent=false}:{focusCurrent?:boolean}){
    while(refreshQueued.current){
     refreshQueued.current=false;
     const next=await getGlobalStatus();
+    fastSummary.current=next.damageEncounters.some(row=>row.outcome==="active"&&row.liveChartCached);
     const current=Date.now();
     setData(next);
     setActivity(previous=>{
-     const updated=new Map(previous);
+     const updated=new Map<number,Activity>();
      next.damageEncounters.forEach(row=>{
       const signature=[row.hitCount,row.totalDamage,row.incomingHitCount||0,row.incomingDamage||0,row.lastDamageAt,row.trackedSpells?.[0]?.id||0].join(":");
-      const prior=updated.get(row.id);
+      const prior=previous.get(row.id);
       if(!prior||prior.signature!==signature){
        const recent=Math.abs(current-stamp(row.lastDamageAt))<=30000;
        updated.set(row.id,{signature,seenAt:prior||recent?current:0});
-      }
+      }else updated.set(row.id,prior);
      });
      return updated;
     });
@@ -103,12 +106,12 @@ export function DamageMeterWindow({focusCurrent=false}:{focusCurrent?:boolean}){
   const clock=window.setInterval(()=>setNow(Date.now()),1000);
   const fallback=window.setInterval(()=>void refresh(),10000);
   let stopLive:(()=>void)|undefined,stopData:(()=>void)|undefined;
-  const schedule=()=>{window.clearTimeout(refreshTimer.current);refreshTimer.current=window.setTimeout(()=>void refresh(),LIVE_REFRESH_DEBOUNCE_MS)};
+  const schedule=()=>{if(refreshTimer.current!==undefined)return;refreshTimer.current=window.setTimeout(()=>{refreshTimer.current=undefined;void refresh()},fastSummary.current?250:LIVE_REFRESH_DEBOUNCE_MS)};
   if(isDesktop()){
    void listen<string[]>("live-log-changed",event=>{if(event.payload.includes("damage")||event.payload.includes("shell"))schedule()}).then(unlisten=>stopLive=unlisten);
    void listen<string>("data-changed",event=>{if(event.payload==="damage.summary"||event.payload==="damage.dot-tick"||event.payload.startsWith("damageTracker."))schedule()}).then(unlisten=>stopData=unlisten);
   }
-  return()=>{window.clearTimeout(refreshTimer.current);window.clearInterval(clock);window.clearInterval(fallback);stopLive?.();stopData?.()}
+  return()=>{window.clearTimeout(refreshTimer.current);refreshTimer.current=undefined;window.clearInterval(clock);window.clearInterval(fallback);stopLive?.();stopData?.()}
  },[refresh]);
  const liveFights=useMemo(()=>{
   if(!data)return[];
@@ -124,6 +127,7 @@ export function DamageMeterWindow({focusCurrent=false}:{focusCurrent?:boolean}){
  useEffect(()=>{if(!focusCurrent)return;const closing=()=>{if(isDesktop())void emit("current-fight-window-closed")},rememberSize=()=>{const prefix=popoutView==="ultra"?"current-fight-ultra":"current-fight-full";localStorage.setItem(`${prefix}-width`,String(window.outerWidth));localStorage.setItem(`${prefix}-height`,String(window.outerHeight))};window.addEventListener("beforeunload",closing);window.addEventListener("resize",rememberSize);return()=>{window.removeEventListener("beforeunload",closing);window.removeEventListener("resize",rememberSize)}},[focusCurrent,popoutView]);
  const focused=focusCurrent?focusedDamageEncounter(liveFights,data?.damageEncounters||[],retainedFightId):undefined;
  const fights=focusCurrent?(focused?[focused]:[]):liveFights;
+ useChartFrameTelemetry(focusCurrent?"current-fight":"damage-meter",fights.length>0);
  const toggleTop=async()=>{
   const next=!onTop;
   if(isDesktop())await getCurrentWindow().setAlwaysOnTop(next);
@@ -141,32 +145,20 @@ export function DamageMeterWindow({focusCurrent=false}:{focusCurrent?:boolean}){
 }
 
 export function DamageMeterPanel({row,now,embedded=false,ultraCompact=false}:{row:DamageEncounter;now:number;embedded?:boolean;ultraCompact?:boolean}){
- const[detail,setDetail]=useState<DamageEncounterDetail|null>(null);
  const previousShares=useRef(new Map<string,number>());
- const detailTimer=useRef<number|undefined>(undefined),detailRequestedAt=useRef(0);
- useEffect(()=>{
-  let active=true;
-  window.clearTimeout(detailTimer.current);
-  if(ultraCompact){setDetail(null);return()=>{active=false}};
-  const refreshInterval=row.players.length>=40||row.hitCount>=2000?1500:500;
-  const delay=Math.max(0,refreshInterval-(Date.now()-detailRequestedAt.current));
-  detailTimer.current=window.setTimeout(()=>{
-   detailRequestedAt.current=Date.now();
-   void getDamageEncounterDetails(row.id).then(value=>{if(active)setDetail(value)}).catch(()=>{});
-  },delay);
-  return()=>{active=false;window.clearTimeout(detailTimer.current)};
- },[row.id,row.hitCount,row.lastDamageAt,row.players.length,ultraCompact]);
  const encounterEnd=row.outcome==="active"?now:stamp(row.lastDamageAt);
  const duration=Math.max(1,Math.floor((encounterEnd-stamp(row.startedAt))/1000));
  const players=rankMeterPlayers(row.players,row.totalDamage,encounterEnd);
+ const names=players.slice(0,6).map(player=>player.name);
+ const meter=useLiveEncounterQuery(row.id,[row.hitCount,row.totalDamage,row.spellDamage,row.lastDamageAt,row.procCount||0,row.outcome,names.join("|")].join(":"),!ultraCompact,row.outcome==="active"&&row.liveChartCached?250:row.players.length>=40||row.hitCount>=2000?750:500,async id=>({...(await getDamageMeterSnapshot(id,names)),names}),row.outcome==="active");
  const incomingTargets=rankIncomingTargets(row.damageTargets||[]);
  const shares=new Map(previousShares.current);
- const effectsByPlayer=useMemo(()=>{const totals=summarizeEncounterPlayerEffects(row,detail?.events||[]);return new Map(row.players.map(player=>{
-  const metrics=playerSpellMetrics(row,player.name);
+ const effectsByPlayer=useMemo(()=>{const grouped=groupPlayerSpellMetrics(row.spellMetrics||[]),totals=summarizeMeterPlayerEffects(row,meter?.directSpells||[],grouped);return new Map(row.players.map(player=>{
+  const metrics=grouped.get(player.name.trim().toLowerCase())||[];
   return [player.name.toLowerCase(),{effects:totals.get(player.name.trim().toLowerCase())||summarizePlayerEffects(row,[],player.name),title:spellEffectTitle(metrics)}] as const;
- }))},[row.players,row.spellMetrics,detail?.events]);
+ }))},[row.players,row.spellMetrics,meter?.directSpells]);
  useEffect(()=>{previousShares.current=new Map(players.map(player=>[player.name,player.contribution]))},[row.totalDamage,row.hitCount]);
- const names=players.slice(0,6).map(player=>player.name);
+ const incomingByName=useMemo(()=>new Map((row.damageTargets||[]).map(target=>[target.name.toLowerCase(),target.totalDamage])),[row.damageTargets]);
  const fighterRows:DamageFighterBarRow[]=players.map(player=>{
   const mine=player.name.toLowerCase()===row.character.toLowerCase();
   const prior=shares.get(player.name);
@@ -177,7 +169,7 @@ export function DamageMeterPanel({row,now,embedded=false,ultraCompact=false}:{ro
    procDps:calculateProcDps(fighterEffects,Math.max(1,participantCombatSeconds(player,encounterEnd))),
    combatSeconds:participantCombatSeconds(player,encounterEnd),contribution:player.contribution,
    contributionDelta:prior===undefined?0:player.contribution-prior,
-   incomingDamage:row.damageTargets?.find(target=>target.name.toLowerCase()===player.name.toLowerCase())?.totalDamage||0,
+   incomingDamage:incomingByName.get(player.name.toLowerCase())||0,
    mine,combatTimeTitle:`DPS clock started with first landed damage at ${player.firstDamageAt}`,
    effects:fighterEffects,effectsTitle:effects?.title,
   };
@@ -193,6 +185,6 @@ export function DamageMeterPanel({row,now,embedded=false,ultraCompact=false}:{ro
    <section className="meter-ranking-panel incoming"><header><div><span>Incoming</span><strong>Damage taken</strong></div><IncomingDamageTotal totalDamage={row.incomingDamage||0} durationSeconds={duration}/></header><DamageIncomingBars targets={incomingTargets} activeCharacter={row.character}/></section>
   </div>
   <DamageProcSpellStack row={row}/>
-  <DamageTrendCharts events={detail?.events||[]} startedAt={row.startedAt} names={names} durationSeconds={duration}/>
+  {meter&&<DamageTrendCharts cumulative={meter.cumulative} recent={meter.timeline} names={meter.names} durationSeconds={duration}/>}
  </article>;
 }

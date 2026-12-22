@@ -1,6 +1,6 @@
 import {describe,expect,it} from "vitest";
 import type {ClericHealCall,DamageEvent} from "../../shared/contracts";
-import {buildClericChainTimeline,buildDamageBurstSeries,buildLiveDpsSeries,damageEncounterSnapshotChanged,dpsMomentum,focusedDamageEncounter,latestHealChainBoundary,discordHealChainSummary,mergeLiveDamageEncounters,mergeRecentRows,selectLiveEncounters,sortLiveEncountersByPlayerTarget,preferredDamageTargetId,stabilizeEncounterArchive} from "./model";
+import {buildClericChainTimeline,buildDamageBurstSeries,buildLiveDpsSeries,damageEncounterSnapshotChanged,dpsMomentum,focusedDamageEncounter,latestHealChainBoundary,discordHealChainSummary,mergeLiveDamageEncounters,mergeRecentRows,selectLiveEncounters,sortLiveEncountersByPlayerTarget,preferredDamageTargetId,stabilizeEncounterArchive,observeLiveFightRows} from "./model";
 
 const event=(id:number,second:number,attacker:string,damage:number):DamageEvent=>({
  id,happenedAt:`2026-09-05 10:00:${String(second).padStart(2,"0")}`,attacker,
@@ -59,6 +59,14 @@ describe("cleric CH chain analytics",()=>{
 });
 
 describe("live DPS analytics",()=>{
+ it("does not mount live charts for a bulk archive import",()=>{
+  const now=Date.parse("2026-09-16T15:01:00"),base={id:1,character:"Utrido",mobName:"Ran Walker",startedAt:"2026-09-16 15:00:50",lastDamageAt:"2026-09-16 15:00:55",totalDamage:100,meleeDamage:100,spellDamage:0,hitCount:2,maxHit:60,outcome:"active" as const,sourceFile:"fixture",weapons:[],players:[]};
+  const history=Array.from({length:5000},(_,index)=>({...base,id:index+2,outcome:"slain" as const,lastDamageAt:"2026-09-15 15:00:55"}));
+  const observed=observeLiveFightRows([base],new Map(),now);
+  const afterImport=observeLiveFightRows([base,...history],observed,now+1000);
+  expect(afterImport.size).toBe(1);
+  expect(selectLiveEncounters([base,...history],"Utrido",new Map([...afterImport].map(([id,recent])=>[id,recent.seenAt])),now+1000,[]).map(row=>row.id)).toEqual([1]);
+ });
  it("detects when the live combat snapshot is newer than the damage page",()=>{
   const base={
    id:1,character:"Utrido",mobName:"Ran Walker",startedAt:"2026-09-16 15:00:00",
@@ -67,7 +75,13 @@ describe("live DPS analytics",()=>{
    weapons:[],players:[],
   };
   expect(damageEncounterSnapshotChanged([base],[base])).toBe(false);
+  const unchanged=[base];
+  expect(mergeLiveDamageEncounters(unchanged,[{...base}])).toBe(unchanged);
+  const withRecent={...base,players:[{name:"Utrido",totalDamage:100,hitCount:2,firstDamageAt:base.startedAt,lastDamageAt:base.lastDamageAt,recentDamage12:100}]};
+  const decayed={...withRecent,players:[{...withRecent.players[0],recentDamage12:0}]};
+  expect(damageEncounterSnapshotChanged([withRecent],[decayed])).toBe(true);
   expect(damageEncounterSnapshotChanged([base],[{...base,totalDamage:150,hitCount:3,lastDamageAt:"2026-09-16 15:00:06"}])).toBe(true);
+  expect(damageEncounterSnapshotChanged([base],[{...base,procCount:1}])).toBe(true);
   expect(damageEncounterSnapshotChanged([], [base])).toBe(true);
   expect(mergeLiveDamageEncounters([{...base,isProtected:true}],[{...base,totalDamage:150}])).toEqual([{...base,totalDamage:150,isProtected:true}]);
   expect(mergeRecentRows([{id:1,value:"old"},{id:2,value:"keep"}],[{id:1,value:"new"},{id:3,value:"latest"}])).toEqual([{id:1,value:"new"},{id:3,value:"latest"},{id:2,value:"keep"}]);
@@ -84,6 +98,9 @@ describe("live DPS analytics",()=>{
   expect(points.at(-1)).toEqual({second:5,group:20,me:10});
   expect(Math.max(...points.map(point=>point.group))).toBe(100);
   expect(Math.max(...points.map(point=>point.me))).toBe(100);
+  const condensed=[{happenedAt:"2026-09-05 10:00:00",groupDamage:100,personalDamage:100},{happenedAt:"2026-09-05 10:00:01",groupDamage:50,personalDamage:0},{happenedAt:"2026-09-05 10:00:04",groupDamage:50,personalDamage:50}];
+  expect(buildLiveDpsSeries(condensed,"Youngman","2026-09-05 10:00:00",5,30,5)).toEqual(points);
+  expect(buildDamageBurstSeries(condensed,"Youngman","2026-09-05 10:00:00",5)).toEqual(buildDamageBurstSeries([event(1,0,"Youngman",100),event(2,1,"Legiteral",50),event(3,4,"Youngman",50)],"Youngman","2026-09-05 10:00:00",5));
  });
 
  it("builds per-second group and personal damage bursts",()=>{

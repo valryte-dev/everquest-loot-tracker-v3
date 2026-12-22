@@ -43,6 +43,9 @@ This document is the repository's architecture gate. It applies to all new featu
 - Emit one scoped notification after a committed batch. Do not refresh unrelated pages or reset in-progress forms because background state changed.
 - Expensive backfills and maintenance operations must be resumable and expose progress through system tasks.
 - Performance-sensitive changes must include a regression test or recorded before/after measurement appropriate to the risk.
+- Live combat visualizations are part of the ingestion performance acceptance gate. Measure chart/status reads concurrently with a production-parser burst and a raid-sized encounter (at least 200 fighters); verify exact damage, DPS and source totals as well as backlog, query latency and UI responsiveness. Keep all fighter rows and detailed history available, but bound live chart point counts, seek indexed recent ranges, coalesce refreshes, and avoid animating or repainting every fighter on every log line. A parser-only throughput test is not sufficient to approve a live combat performance change.
+- Visible damage bars and charts have priority over database housekeeping. Yield between bounded background transactions while a full combat read is pending; do not hold the writer gate while waiting for a read. Live ingestion may yield only while it can keep the current chart data fresh: do not delay a saturated writer whose committed events are the chart input. Measure append-to-chart freshness, not just commit or query times, and never discard records to improve responsiveness.
+- The always-visible compact fight strip must use the shell combat projection; do not request rolling DPS, active spell activity, or CH-chain detail unless a full combat surface is visible. Full combat windows share a coalesced snapshot, and a compact response must never replace detailed fight data on navigation.
 
 ## 6. UI consistency and accessibility
 

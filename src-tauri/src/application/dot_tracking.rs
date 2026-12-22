@@ -2,7 +2,7 @@ use super::combat_metrics::{
     insert_or_get_damage_encounter, record_inferred_dot_tick, record_inferred_proc_damage,
 };
 use crate::{
-    domain::log_events::{parse_envelope, LogEvent},
+    domain::log_events::LogEvent,
     infrastructure::{
         proc_catalog,
         spell_catalog::{CombatSpellProfile, SpellCatalog},
@@ -11,11 +11,13 @@ use crate::{
 use chrono::{Duration, Local, NaiveDateTime};
 use regex::Regex;
 use rusqlite::{params, OptionalExtension};
+use serde::{Deserialize, Serialize};
 use std::time::{Duration as StdDuration, Instant};
 
 const GLOW_WINDOW_SECONDS: i64 = 3;
 const CAST_FALLBACK_WINDOW_SECONDS: i64 = 15;
 const CAST_RESOLUTION_TOLERANCE_MILLISECONDS: i64 = 2_000;
+const MAX_SHADOW_BOUNDARY_BYTES: usize = 16 * 1024;
 
 struct CompiledProfile {
     profile: CombatSpellProfile,
@@ -23,27 +25,28 @@ struct CompiledProfile {
     hint: String,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct RecentGlow {
     happened_at: NaiveDateTime,
     owner_name: String,
     item_name: String,
 }
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct RecentCast {
     happened_at: NaiveDateTime,
     expected_at: Option<NaiveDateTime>,
     spell_name: String,
 }
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct RecentNonMelee {
     source: String,
+    source_offset: i64,
     happened_at: NaiveDateTime,
     target_name: String,
     amount: u64,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct PendingProc {
     source: String,
     source_offset: i64,
@@ -68,9 +71,90 @@ pub struct DotTracker {
     recent_non_melee: Option<RecentNonMelee>,
     pending_proc: Option<PendingProc>,
     last_flush_at: Option<NaiveDateTime>,
+    shadow_boundary: Option<(i64, u64)>,
+}
+
+// Only mutable attribution state participates in a log transaction. The
+// compiled reference catalog is a cache and need not be copied or rolled back.
+#[derive(Serialize, Deserialize)]
+pub(super) struct DotCheckpoint {
+    recent_glow: Option<RecentGlow>,
+    recent_cast: Option<RecentCast>,
+    recent_non_melee: Option<RecentNonMelee>,
+    pending_proc: Option<PendingProc>,
+    last_flush_at: Option<NaiveDateTime>,
+    #[serde(skip)]
+    shadow_boundary: Option<(i64, u64)>,
 }
 
 impl DotTracker {
+    pub(super) fn checkpoint(&self) -> DotCheckpoint {
+        DotCheckpoint {
+            recent_glow: self.recent_glow.clone(),
+            recent_cast: self.recent_cast.clone(),
+            recent_non_melee: self.recent_non_melee.clone(),
+            pending_proc: self.pending_proc.clone(),
+            last_flush_at: self.last_flush_at,
+            shadow_boundary: self.shadow_boundary,
+        }
+    }
+
+    pub(super) fn restore(&mut self, checkpoint: DotCheckpoint) {
+        self.recent_glow = checkpoint.recent_glow;
+        self.recent_cast = checkpoint.recent_cast;
+        self.recent_non_melee = checkpoint.recent_non_melee;
+        self.pending_proc = checkpoint.pending_proc;
+        self.last_flush_at = checkpoint.last_flush_at;
+        self.shadow_boundary = checkpoint.shadow_boundary;
+    }
+
+    pub(super) fn restore_shadow_boundary(
+        &mut self,
+        id: i64,
+        offset: u64,
+        state: Option<&str>,
+    ) -> Result<(), String> {
+        if self.shadow_boundary == Some((id, offset)) {
+            return Ok(());
+        }
+        if let Some(state) = state {
+            let checkpoint: VersionedBoundary =
+                serde_json::from_str(state).map_err(|e| e.to_string())?;
+            if checkpoint.version != 1 {
+                return Err("unsupported spell boundary version".into());
+            }
+            self.restore(checkpoint.state);
+        } else {
+            self.clear_attribution();
+            self.last_flush_at = None;
+        }
+        self.shadow_boundary = Some((id, offset));
+        Ok(())
+    }
+
+    pub(super) fn save_shadow_boundary(
+        &mut self,
+        id: i64,
+        offset: u64,
+    ) -> Result<Option<String>, String> {
+        self.shadow_boundary = Some((id, offset));
+        let state = serde_json::to_string(&VersionedBoundary {
+            version: 1,
+            state: self.checkpoint(),
+        })
+        .map_err(|e| e.to_string())?;
+        // Never persist a log-sized malformed clue; the active in-memory
+        // tracker still retains its evidence until the normal expiry rules.
+        Ok((state.len() <= MAX_SHADOW_BOUNDARY_BYTES).then_some(state))
+    }
+
+    pub(super) fn clear_attribution(&mut self) {
+        self.recent_glow = None;
+        self.recent_cast = None;
+        self.recent_non_melee = None;
+        self.pending_proc = None;
+        self.shadow_boundary = None;
+    }
     pub fn new(catalog: SpellCatalog) -> Self {
         Self {
             catalog,
@@ -81,6 +165,7 @@ impl DotTracker {
             recent_non_melee: None,
             pending_proc: None,
             last_flush_at: None,
+            shadow_boundary: None,
         }
     }
 
@@ -97,6 +182,7 @@ impl DotTracker {
         }
     }
 
+    #[cfg(test)]
     pub fn process_line(
         &mut self,
         connection: &rusqlite::Connection,
@@ -106,9 +192,28 @@ impl DotTracker {
         character: &str,
         event: Option<&LogEvent>,
     ) -> Result<usize, String> {
-        let Some((happened_at, body)) = parse_envelope(raw) else {
+        let Some(envelope) = crate::domain::log_events::parse_envelope(raw) else {
             return Ok(0);
         };
+        self.process_envelope(
+            connection,
+            source,
+            source_offset,
+            envelope,
+            character,
+            event,
+        )
+    }
+
+    pub(super) fn process_envelope(
+        &mut self,
+        connection: &rusqlite::Connection,
+        source: &str,
+        source_offset: i64,
+        (happened_at, body): (NaiveDateTime, &str),
+        character: &str,
+        event: Option<&LogEvent>,
+    ) -> Result<usize, String> {
         self.refresh_profiles();
         let preceding_non_melee = self.recent_non_melee.take();
         let mut changed = 0;
@@ -425,6 +530,7 @@ impl DotTracker {
             if damage_type.as_str() == "spell" && attack.eq_ignore_ascii_case("non-melee") {
                 self.recent_non_melee = Some(RecentNonMelee {
                     source: source.to_owned(),
+                    source_offset,
                     happened_at,
                     target_name: mob_name.clone(),
                     amount: *amount,
@@ -434,10 +540,18 @@ impl DotTracker {
 
         match event {
             Some(LogEvent::MobSlain { mob_name, .. }) => {
-                changed += finish_target(connection, source, mob_name, happened_at, "slain")?;
+                changed += finish_target(
+                    connection,
+                    source,
+                    source_offset,
+                    mob_name,
+                    happened_at,
+                    "slain",
+                )?;
             }
             Some(LogEvent::PlayerDeath { .. }) => {
-                changed += finish_character(connection, source, character, happened_at)?;
+                changed +=
+                    finish_character(connection, source, source_offset, character, happened_at)?;
             }
             _ => {}
         }
@@ -529,6 +643,12 @@ impl DotTracker {
         }
         Ok(changed)
     }
+}
+
+#[derive(Serialize, Deserialize)]
+struct VersionedBoundary {
+    version: u8,
+    state: DotCheckpoint,
 }
 
 fn cast_resolution_matches(
@@ -629,6 +749,12 @@ fn land_dot(
     tick_interval_seconds: u32,
     tick_count: u32,
 ) -> Result<(usize, i64), String> {
+    if let Some(id) = connection.query_row(
+        "SELECT id FROM dot_applications WHERE source_file=? AND source_offset=? AND spell_name=? COLLATE NOCASE",
+        params![source,source_offset,spell_name], |row| row.get(0),
+    ).optional().map_err(|error|error.to_string())? {
+        return Ok((0,id));
+    }
     let encounter_id = ensure_encounter(
         connection,
         source,
@@ -718,6 +844,9 @@ fn record_unattributed_landing(
     spell_name: &str,
     source_name: Option<&str>,
 ) -> Result<usize, String> {
+    if spell_activity_exists(connection, source, source_offset, spell_name)? {
+        return Ok(0);
+    }
     let encounter_id = ensure_encounter(
         connection,
         source,
@@ -757,6 +886,9 @@ fn record_confirmed_landing(
     tick_interval_seconds: u32,
     tick_count: Option<u32>,
 ) -> Result<usize, String> {
+    if spell_activity_exists(connection, source, source_offset, spell_name)? {
+        return Ok(0);
+    }
     let mut changed = 0;
     let dot_application_id =
         if let (Some(damage_per_tick), Some(tick_count)) = (damage_per_tick, tick_count) {
@@ -810,6 +942,18 @@ fn record_confirmed_landing(
         source_name,
     )?;
     Ok(changed)
+}
+
+fn spell_activity_exists(
+    connection: &rusqlite::Connection,
+    source: &str,
+    source_offset: i64,
+    spell_name: &str,
+) -> Result<bool, String> {
+    connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM combat_spell_activity WHERE source_file=? AND landing_source_offset=? AND spell_name=? COLLATE NOCASE)",
+        params![source,source_offset,spell_name], |row|row.get(0),
+    ).map_err(|error|error.to_string())
 }
 #[allow(clippy::too_many_arguments)]
 fn record_spell_activity(
@@ -992,23 +1136,55 @@ fn record_proc_occurrence(
         )
         .map_err(|error| error.to_string())?;
     if direct_damage > 0 {
-        changed += record_inferred_proc_damage(
-            connection,
-            encounter_id,
-            occurrence_id,
-            direct_damage_at,
-            caster,
-            &pending.spell_name,
-            direct_damage,
-        )?;
-        let damage_event_id = connection
-            .query_row(
-                "SELECT id FROM damage_events WHERE source_file=? AND source_offset=1",
-                [format!("proc://{occurrence_id}")],
-                |row| row.get::<_, i64>(0),
-            )
-            .optional()
-            .map_err(|error| error.to_string())?;
+        // The ordinary parser may have already credited the immediately
+        // preceding non-melee line to a recent cast. The confirmed proc is
+        // stronger evidence; reuse that exact damage event instead of adding it.
+        let existing = if let Some(damage) = &pending.preceding_non_melee {
+            connection.query_row(
+                "SELECT id,attack_kind FROM damage_events WHERE source_file=? AND source_offset=?
+                 AND encounter_id=? AND attacker_name=? COLLATE NOCASE AND damage_type='spell'
+                 AND damage=? AND happened_at=?",
+                params![damage.source,damage.source_offset,encounter_id,caster,direct_damage as i64,direct_damage_at.to_string()],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+            ).optional().map_err(|error| error.to_string())?
+        } else {
+            None
+        };
+        let damage_event_id = if let Some((id, old_attack)) = existing {
+            if !old_attack.eq_ignore_ascii_case(&pending.spell_name) {
+                connection
+                    .execute(
+                        "UPDATE damage_events SET attack_kind=? WHERE id=?",
+                        params![pending.spell_name, id],
+                    )
+                    .map_err(|error| error.to_string())?;
+                // The existing update trigger maintains totals/counts, but not
+                // the old attack's maximum when its largest hit is reassigned.
+                connection.execute(
+                    "UPDATE damage_attack_type_summaries SET max_hit=(SELECT COALESCE(MAX(damage),0) FROM damage_events WHERE encounter_id=?1 AND attack_kind=?2 COLLATE NOCASE AND damage_type='spell') WHERE encounter_id=?1 AND attack_kind=?2 COLLATE NOCASE AND damage_type='spell'",
+                    params![encounter_id,old_attack],
+                ).map_err(|error|error.to_string())?;
+            }
+            Some(id)
+        } else {
+            changed += record_inferred_proc_damage(
+                connection,
+                encounter_id,
+                occurrence_id,
+                direct_damage_at,
+                caster,
+                &pending.spell_name,
+                direct_damage,
+            )?;
+            connection
+                .query_row(
+                    "SELECT id FROM damage_events WHERE source_file=? AND source_offset=1",
+                    [format!("proc://{occurrence_id}")],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()
+                .map_err(|error| error.to_string())?
+        };
         connection
             .execute(
                 "UPDATE proc_occurrences SET damage_event_id=? WHERE id=?",
@@ -1035,26 +1211,28 @@ fn disable_duplicate_inference(
 fn finish_target(
     connection: &rusqlite::Connection,
     source: &str,
+    source_offset: i64,
     mob: &str,
     at: NaiveDateTime,
     status: &str,
 ) -> Result<usize, String> {
     connection.execute(
-        "UPDATE dot_applications SET status=?,ended_at=? WHERE source_file=? AND target_name=? COLLATE NOCASE AND status='active'",
-        params![status,at.to_string(),source,mob],
+        "UPDATE dot_applications SET status=?,ended_at=? WHERE source_file=? AND target_name=? COLLATE NOCASE AND status='active' AND source_offset<=?",
+        params![status,at.to_string(),source,mob,source_offset],
     ).map_err(|error| error.to_string())
 }
 
 fn finish_character(
     connection: &rusqlite::Connection,
     source: &str,
+    source_offset: i64,
     character: &str,
     at: NaiveDateTime,
 ) -> Result<usize, String> {
     connection.execute(
         "UPDATE dot_applications SET status='playerDeath',ended_at=? WHERE status='active' AND source_file=?
-         AND encounter_id IN (SELECT id FROM damage_encounters WHERE character_name=? COLLATE NOCASE)",
-        params![at.to_string(),source,character],
+         AND encounter_id IN (SELECT id FROM damage_encounters WHERE character_name=? COLLATE NOCASE) AND source_offset<=?",
+        params![at.to_string(),source,character,source_offset],
     ).map_err(|error| error.to_string())
 }
 
@@ -1180,6 +1358,7 @@ mod tests {
             recent_non_melee: None,
             pending_proc: None,
             last_flush_at: None,
+            shadow_boundary: None,
         };
         let connection = database.connect().unwrap();
         let glow = "[Sun Sep 06 10:53:00 2026] Your Test Weapon begins to glow.";
@@ -1232,6 +1411,7 @@ mod tests {
             recent_non_melee: None,
             pending_proc: None,
             last_flush_at: None,
+            shadow_boundary: None,
         };
         let connection = database.connect().unwrap();
         for (offset, line) in [
@@ -1300,6 +1480,7 @@ mod tests {
             recent_non_melee: None,
             pending_proc: None,
             last_flush_at: None,
+            shadow_boundary: None,
         };
         let connection = database.connect().unwrap();
 
@@ -1354,6 +1535,7 @@ mod tests {
             recent_non_melee: None,
             pending_proc: None,
             last_flush_at: None,
+            shadow_boundary: None,
         };
         let connection = database.connect().unwrap();
         let lines = [
@@ -1417,6 +1599,7 @@ mod tests {
             recent_non_melee: None,
             pending_proc: None,
             last_flush_at: None,
+            shadow_boundary: None,
         };
         let connection = database.connect().unwrap();
         for (index, line) in [
@@ -1481,6 +1664,7 @@ mod tests {
             recent_non_melee: None,
             pending_proc: None,
             last_flush_at: None,
+            shadow_boundary: None,
         };
         let connection = database.connect().unwrap();
         let lines = [
@@ -1554,6 +1738,7 @@ mod tests {
             recent_non_melee: None,
             pending_proc: None,
             last_flush_at: None,
+            shadow_boundary: None,
         };
         let connection = database.connect().unwrap();
         for (index, line) in [
@@ -1604,6 +1789,7 @@ mod tests {
             recent_non_melee: None,
             pending_proc: None,
             last_flush_at: None,
+            shadow_boundary: None,
         };
         let connection = database.connect().unwrap();
 
@@ -1727,6 +1913,7 @@ mod tests {
             recent_non_melee: None,
             pending_proc: None,
             last_flush_at: None,
+            shadow_boundary: None,
         };
         let connection = database.connect().unwrap();
         let lines = [
@@ -1773,6 +1960,7 @@ mod tests {
             recent_non_melee: None,
             pending_proc: None,
             last_flush_at: None,
+            shadow_boundary: None,
         };
         let connection = database.connect().unwrap();
         for (offset, raw) in [
@@ -1823,6 +2011,7 @@ mod tests {
             recent_non_melee: None,
             pending_proc: None,
             last_flush_at: None,
+            shadow_boundary: None,
         };
         let connection = database.connect().unwrap();
         let lines = [
@@ -1867,6 +2056,7 @@ mod tests {
             recent_non_melee: None,
             pending_proc: None,
             last_flush_at: None,
+            shadow_boundary: None,
         };
         let connection = database.connect().unwrap();
         let non_melee =
@@ -1989,6 +2179,7 @@ mod tests {
             recent_non_melee: None,
             pending_proc: None,
             last_flush_at: None,
+            shadow_boundary: None,
         };
         let connection = database.connect().unwrap();
         connection
@@ -2054,6 +2245,7 @@ mod tests {
             recent_non_melee: None,
             pending_proc: None,
             last_flush_at: None,
+            shadow_boundary: None,
         };
         let connection = database.connect().unwrap();
         let cast = "[Sun Sep 06 10:52:59 2026] You begin casting Dawncall.";
@@ -2112,6 +2304,7 @@ mod tests {
             recent_non_melee: None,
             pending_proc: None,
             last_flush_at: None,
+            shadow_boundary: None,
         };
         let connection = database.connect().unwrap();
         let source = "eqlog_Asquatii.txt";
@@ -2183,6 +2376,7 @@ mod tests {
             recent_non_melee: None,
             pending_proc: None,
             last_flush_at: None,
+            shadow_boundary: None,
         };
         let connection = database.connect().unwrap();
         for (offset, line) in [
@@ -2231,6 +2425,7 @@ mod tests {
             recent_non_melee: None,
             pending_proc: None,
             last_flush_at: None,
+            shadow_boundary: None,
         };
         let connection = database.connect().unwrap();
         for (offset, line) in [
@@ -2273,6 +2468,7 @@ mod tests {
             recent_non_melee: None,
             pending_proc: None,
             last_flush_at: None,
+            shadow_boundary: None,
         };
         let connection = database.connect().unwrap();
         let cast = "[Sun Sep 06 10:53:01 2026] You begin casting Dawncall.";

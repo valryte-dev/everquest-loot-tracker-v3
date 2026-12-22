@@ -1,4 +1,4 @@
-import type {DamageEncounter,DamageEvent,DamageParticipant,DamageSpellMetric,DamageTarget} from "../../shared/contracts";
+import type {DamageEncounter,DamageEvent,DamageParticipant,DamageSpellMetric,DamageTarget,MeterDamageBucket,MeterDirectSpellTotal,MeterSecondDamageBucket,MeterTrendPoint} from "../../shared/contracts";
 
 const stamp=(value:string)=>Date.parse(value.includes("T")?value:value.replace(" ","T"));
 
@@ -67,6 +67,15 @@ export function playerSpellMetrics(encounter:DamageEncounter,playerName:string):
  return (encounter.spellMetrics||[]).filter(metric=>metric.playerName.trim().toLowerCase()===wanted);
 }
 
+export function groupPlayerSpellMetrics(metrics:DamageSpellMetric[]):Map<string,DamageSpellMetric[]>{
+ const byPlayer=new Map<string,DamageSpellMetric[]>();
+ for(const metric of metrics){
+  const key=metric.playerName.trim().toLowerCase(),rows=byPlayer.get(key)||[];
+  rows.push(metric);byPlayer.set(key,rows);
+ }
+ return byPlayer;
+}
+
 export function summarizeSpellMetrics(metrics:DamageSpellMetric[]):SpellMetricTotals{
  return metrics.reduce((total,metric)=>({
   procCount:total.procCount+metric.procCount,
@@ -111,13 +120,6 @@ export function summarizePlayerEffects(encounter:DamageEncounter,events:DamageEv
 }
 
 export function summarizeEncounterPlayerEffects(encounter:DamageEncounter,events:DamageEvent[]):Map<string,PlayerEffectTotals>{
- const metricsByPlayer=new Map<string,DamageSpellMetric[]>();
- for(const metric of encounter.spellMetrics||[]){
-  const key=metric.playerName.trim().toLowerCase();
-  const rows=metricsByPlayer.get(key)||[];
-  rows.push(metric);
-  metricsByPlayer.set(key,rows);
- }
  const directByPlayer=new Map<string,{count:number;damage:number}>();
  for(const event of events){
   if(event.damageType!=="spell"||event.source==="proc"||event.source==="dot")continue;
@@ -127,6 +129,11 @@ export function summarizeEncounterPlayerEffects(encounter:DamageEncounter,events
   current.damage+=event.damage;
   directByPlayer.set(key,current);
  }
+ return summarizeMeterPlayerEffects(encounter,[...directByPlayer].map(([attacker,total])=>({attacker,...total})));
+}
+
+export function summarizeMeterPlayerEffects(encounter:DamageEncounter,directSpells:MeterDirectSpellTotal[],metricsByPlayer=groupPlayerSpellMetrics(encounter.spellMetrics||[])):Map<string,PlayerEffectTotals>{
+ const directByPlayer=new Map(directSpells.map(row=>[row.attacker.trim().toLowerCase(),row]));
  const totals=new Map<string,PlayerEffectTotals>();
  for(const player of encounter.players){
   const key=player.name.trim().toLowerCase();
@@ -180,10 +187,6 @@ export interface RollingDpsPoint {
  second:number;
  dps:Record<string,number>;
 }
-export interface MeterTrendPoint {
- second:number;
- totals:Record<string,number>;
-}
 
 export function formatCombatClock(seconds:number):string{
  const value=Math.max(0,Math.floor(seconds));
@@ -213,13 +216,14 @@ export function rankIncomingTargets(targets:DamageTarget[]):IncomingTarget[]{
   .map((target,index)=>({...target,rank:index+1,contribution:target.totalDamage/Math.max(1,total)*100}));
 }
 
-export function buildMeterTrend(events:DamageEvent[],startedAt:string,names:string[],maxPoints=60):MeterTrendPoint[]{
+export function buildMeterTrend(events:MeterDamageBucket[],startedAt:string,names:string[],maxPoints=60):MeterTrendPoint[]{
  const canonical=new Map(names.map(name=>[name.toLowerCase(),name]));
  const bySecond=new Map<number,Map<string,number>>();
- for(const event of [...events].sort((a,b)=>stamp(a.happenedAt)-stamp(b.happenedAt)||a.id-b.id)){
+ const start=stamp(startedAt);
+ for(const event of events){
   const name=canonical.get(event.attacker.toLowerCase());
   if(!name)continue;
-  const second=Math.max(0,Math.floor((stamp(event.happenedAt)-stamp(startedAt))/1000));
+  const second=Math.max(0,Math.floor((stamp(event.happenedAt)-start)/1000));
   const bucket=bySecond.get(second)||new Map<string,number>();
   bucket.set(name,(bucket.get(name)||0)+event.damage);
   bySecond.set(second,bucket);
@@ -239,25 +243,31 @@ export function buildMeterTrend(events:DamageEvent[],startedAt:string,names:stri
  }
  return sampled;
 }
-export function buildRollingDpsTrend(events:DamageEvent[],startedAt:string,names:string[],durationSeconds:number,windowSeconds=30,horizonSeconds=120):RollingDpsPoint[]{
+export function buildRollingDpsTrend(events:MeterDamageBucket[],startedAt:string,names:string[],durationSeconds:number,windowSeconds=30,horizonSeconds=120):RollingDpsPoint[]{
+ const origin=stamp(startedAt);
+ return buildRollingDpsFromSeconds(events.map(event=>({second:Math.max(0,Math.floor((stamp(event.happenedAt)-origin)/1000)),attacker:event.attacker,damage:event.damage})),names,durationSeconds,windowSeconds,horizonSeconds);
+}
+export function buildRollingDpsFromSeconds(events:MeterSecondDamageBucket[],names:string[],durationSeconds:number,windowSeconds=30,horizonSeconds=120):RollingDpsPoint[]{
  const canonical=new Map(names.map(name=>[name.toLowerCase(),name]));
  const bySecond=new Map<number,Map<string,number>>();
  const duration=Math.max(0,Math.floor(durationSeconds)),window=Math.max(1,Math.floor(windowSeconds));
+ const start=Math.max(0,duration-Math.max(1,Math.floor(horizonSeconds))),points:RollingDpsPoint[]=[];
+ const firstNeeded=Math.max(0,start-window+1);
  for(const event of events){
   const name=canonical.get(event.attacker.toLowerCase());
   if(!name)continue;
-  const second=Math.max(0,Math.floor((stamp(event.happenedAt)-stamp(startedAt))/1000));
-  if(second>duration)continue;
+  const second=event.second;
+  if(second>duration||second<firstNeeded)continue;
   const bucket=bySecond.get(second)||new Map<string,number>();
   bucket.set(name,(bucket.get(name)||0)+event.damage);
   bySecond.set(second,bucket);
  }
- const start=Math.max(0,duration-Math.max(1,Math.floor(horizonSeconds))),points:RollingDpsPoint[]=[];
+ const totals:Record<string,number>=Object.fromEntries(names.map(name=>[name,0]));
+ const add=(second:number,multiplier:number)=>{for(const [name,damage] of bySecond.get(second)||[])totals[name]=(totals[name]||0)+damage*multiplier};
+ for(let cursor=firstNeeded;cursor<start;cursor++)add(cursor,1);
  for(let second=start;second<=duration;second++){
-  const totals:Record<string,number>=Object.fromEntries(names.map(name=>[name,0]));
-  for(let cursor=Math.max(0,second-window+1);cursor<=second;cursor++){
-   for(const [name,damage] of bySecond.get(cursor)||[])totals[name]=(totals[name]||0)+damage;
-  }
+  if(second>start)add(second-window,-1);
+  add(second,1);
   const divisor=Math.min(window,Math.max(1,second));
   points.push({second,dps:Object.fromEntries(names.map(name=>[name,(totals[name]||0)/divisor]))});
  }

@@ -1,0 +1,10 @@
+.compound-recipe-actions {
+ display: flex;
+ flex-wrap: wrap;
+ justify-content: flex-end;
+ gap: 6px;
+}
+
+.compound-recipe-actions button {
+ white-space: nowrap;
+}

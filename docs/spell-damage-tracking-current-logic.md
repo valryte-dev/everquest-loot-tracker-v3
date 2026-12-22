@@ -84,7 +84,7 @@ Your <Item> begins to glow.
 
 A named `has taken ... from your <Spell>` line is canonical active-character damage and retains its spell name. A generic non-melee line immediately before a unique catalog landing is retained in tracker memory as active-character proc evidence; after the next same-target combat action confirms the proc, its logged amount becomes the proc damage. Separately, a generic non-melee line after a confirmed direct-cast or item-click landing during the previous six seconds is persisted under that spell name. Other unattributed generic lines are discarded.
 
-**Audit flag:** the six-second direct-cast/item-click association window can select the wrong spell if the active character lands multiple effects on the same target close together. The three-line proc rule requires consecutive parsed log entries and the same normalized target.
+**Audit flag:** the six-second direct-cast/item-click association window can select the wrong spell if the active character lands multiple effects on the same target close together. A confirmed proc now supersedes a previously credited generic hit at the exact preceding byte offset, provided the same encounter, caster, amount and timestamp match. The original damage event is reclassified and linked to the proc rather than counted twice. The three-line proc rule requires consecutive parsed log entries and the same normalized target.
 
 ### Explicit incoming damage
 
@@ -193,7 +193,7 @@ The 271-point pierce remains ordinary observed melee damage. Dawncall is not sto
 
 Explicit damage enters `damage_events` and updates encounter totals, spell damage, hit count, max hit, participant summaries, and DPS.
 
-An attack-confirmed proc creates one synthetic event when it has either an immediately preceding logged non-melee amount or catalog `direct_damage > 0`:
+An attack-confirmed proc uses the immediately preceding logged non-melee amount or catalog `direct_damage > 0`. If the original non-melee event was already stored for the same fight, caster, timestamp and amount, the parser reclassifies that event and links it to the proc occurrence. Otherwise it creates one synthetic event:
 
 ```text
 source_file = proc://<occurrence id>
@@ -247,7 +247,7 @@ A confirmed landing reuses an `active` encounter matching source file, log chara
 | `damage_spell_summaries` | Incremental per-encounter/caster/spell metrics. |
 | `combat_spell_activity` | Recognized landing feed with source classification. |
 
-Idempotency uses original source/offset for landings and procs, `proc://<id>` for direct proc damage, and `dot://<application id>` plus tick number for DoT ticks.
+Idempotency uses original source/offset for landings and procs, the linked original damage event or `proc://<id>` for direct proc damage, and `dot://<application id>` plus tick number for DoT ticks.
 
 ## Displayed metrics
 

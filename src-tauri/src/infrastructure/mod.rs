@@ -1,3 +1,4 @@
+pub(crate) mod chart_read_priority;
 pub mod database;
 pub mod diagnostics;
 pub mod item_appearance_catalog;

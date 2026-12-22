@@ -2,19 +2,27 @@ mod ch_replay_library;
 mod ch_training;
 mod combat_metrics;
 mod damage_analytics;
+mod damage_meter;
 mod data;
 mod database_management;
+mod database_restore;
 mod diagnostics;
 mod dot_tracking;
 mod dot_training;
 mod eq_time;
 mod experience_tracking;
 mod friends_sync;
+mod ingestion_metrics;
+mod live_combat_model;
+mod log_batch;
+mod log_source_evidence;
+mod log_source_identity;
 mod map_tracking;
 mod model_pack;
 mod portrait_studio;
 mod proc_coach;
 mod proc_evidence;
+mod quakes;
 mod quest_catalog;
 mod replay_library;
 mod runtime;
@@ -41,7 +49,7 @@ use serde_json::Value;
 use std::{
     path::PathBuf,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant},
@@ -58,6 +66,13 @@ use crate::infrastructure::{
     spell_catalog::{SpellCatalog, SpellCatalogStatus, SpellInfo},
 };
 
+#[derive(Default)]
+struct GlobalCombatCacheState {
+    entry: Option<(u64, Instant, bool, Value)>,
+    last_full_request: Option<Instant>,
+}
+type GlobalCombatCache = Arc<Mutex<GlobalCombatCacheState>>;
+
 pub struct AppState {
     database: Database,
     database_path: PathBuf,
@@ -66,7 +81,9 @@ pub struct AppState {
     spell_catalog: SpellCatalog,
     revision: Arc<AtomicU64>,
     tasks: system_tasks::TaskRegistry,
-    global_combat_cache: Mutex<Option<(u64, Instant, Value)>>,
+    restore_in_progress: AtomicBool,
+    global_combat_cache: GlobalCombatCache,
+    live_combat_model: Arc<live_combat_model::LiveCombatModel>,
 }
 
 #[derive(Debug, Serialize)]
@@ -83,13 +100,23 @@ pub struct BootstrapStatus {
 impl AppState {
     pub fn initialize() -> Result<Self, String> {
         let database_path = paths::database_path().map_err(|error| error.to_string())?;
+        let instance_lock = database_restore::acquire_instance(&database_path)?;
+        let restore_notice = database_restore::apply_pending(&database_path)?;
         let legacy_database = database_path.exists();
-        let database = Database::open(&database_path).map_err(|error| error.to_string())?;
+        let database = Database::open(&database_path)
+            .map_err(|error| error.to_string())?
+            .with_instance_lock(instance_lock);
         let schema_version = database.migrate().map_err(|error| error.to_string())?;
         data::sync_normalized_models(&database)?;
         let spell_catalog =
             SpellCatalog::open(paths::spell_database_path().map_err(|error| error.to_string())?)?;
         clear_current_group(&database)?;
+        let tasks = system_tasks::TaskRegistry::default();
+        if let Some(detail) = restore_notice {
+            tracing::info!(%detail, "Offline database restore");
+            tasks.start("database-restore", "Database restore", &detail, None);
+            tasks.finish("database-restore", &Ok(serde_json::json!({})), &detail);
+        }
         Ok(Self {
             database,
             database_path,
@@ -97,8 +124,10 @@ impl AppState {
             legacy_database,
             spell_catalog,
             revision: Arc::new(AtomicU64::new(1)),
-            tasks: system_tasks::TaskRegistry::default(),
-            global_combat_cache: Mutex::new(None),
+            tasks,
+            restore_in_progress: AtomicBool::new(false),
+            global_combat_cache: Arc::new(Mutex::new(GlobalCombatCacheState::default())),
+            live_combat_model: Arc::new(live_combat_model::LiveCombatModel::from_environment()),
         })
     }
 
@@ -112,12 +141,12 @@ impl AppState {
             self.spell_catalog.clone(),
         );
         services::start_update_check(
-            self.database_path.clone(),
+            self.database.clone(),
             app_handle.clone(),
             self.revision.clone(),
         );
         services::start_market_refresh(
-            self.database_path.clone(),
+            self.database.clone(),
             app_handle.clone(),
             self.revision.clone(),
         );
@@ -127,7 +156,7 @@ impl AppState {
             self.revision.clone(),
         );
         timer_sync::start(self.database.clone());
-        services::start_web(self.database_path.clone());
+        services::start_web(self.database.clone());
     }
 }
 
@@ -158,6 +187,25 @@ pub fn diagnostics_report(
     state: tauri::State<'_, AppState>,
 ) -> Result<diagnostics::DiagnosticsReport, String> {
     diagnostics::report(&state.database)
+}
+
+#[tauri::command]
+pub async fn ingestion_diagnostics(
+    state: tauri::State<'_, AppState>,
+) -> Result<ingestion_metrics::DiagnosticsSnapshot, String> {
+    let database = state.database.clone();
+    let path = state.database_path.clone();
+    let model = state.live_combat_model.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        ingestion_metrics::diagnostics(&database, &path).map(|value| value.with_live_model(&model))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub fn ingestion_diagnostics_set_enabled(enabled: bool) {
+    ingestion_metrics::set_enabled(enabled);
 }
 
 #[tauri::command]
@@ -583,6 +631,41 @@ pub fn damage_encounter_telemetry(
     data::damage_encounter_telemetry(&state.database, id)
 }
 #[tauri::command]
+pub async fn damage_meter_snapshot(
+    state: tauri::State<'_, AppState>,
+    id: i64,
+    names: Vec<String>,
+) -> Result<damage_meter::DamageMeterSnapshot, String> {
+    let database = state.database.clone();
+    let model = state.live_combat_model.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if model.enabled() {
+            damage_meter::load_with_model(&database, id, names, &model)
+        } else {
+            damage_meter::load(&database, id, names)
+        }
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+#[tauri::command]
+pub async fn damage_momentum_snapshot(
+    state: tauri::State<'_, AppState>,
+    id: i64,
+) -> Result<Vec<damage_meter::MomentumDamageBucket>, String> {
+    let database = state.database.clone();
+    let model = state.live_combat_model.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if model.enabled() {
+            damage_meter::load_momentum_with_model(&database, id, &model)
+        } else {
+            damage_meter::load_momentum(&database, id)
+        }
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+#[tauri::command]
 pub async fn damage_proc_evidence(
     state: tauri::State<'_, AppState>,
     encounter_id: i64,
@@ -662,29 +745,94 @@ pub fn app_revision(state: tauri::State<'_, AppState>) -> u64 {
 }
 
 #[tauri::command]
-pub fn global_status_snapshot(state: tauri::State<'_, AppState>) -> Result<Value, String> {
-    let revision = state.revision.load(Ordering::Acquire);
-    let mut cache = state
-        .global_combat_cache
-        .lock()
-        .map_err(|_| "Global combat status cache is unavailable".to_owned())?;
-    let mut status = match cache.as_ref() {
-        Some((cached_revision, captured_at, cached))
-            if *cached_revision == revision
-                || captured_at.elapsed() < Duration::from_millis(750) =>
-        {
-            cached.clone()
+pub async fn global_status_snapshot(
+    state: tauri::State<'_, AppState>,
+    full_combat: Option<bool>,
+) -> Result<Value, String> {
+    let database = state.database.clone();
+    let revision = Arc::clone(&state.revision);
+    let cache = Arc::clone(&state.global_combat_cache);
+    let model = Arc::clone(&state.live_combat_model);
+    let tasks = state.tasks.clone();
+    let full_combat = full_combat.unwrap_or(true);
+    // Multiple windows share this cache, but neither SQLite reads nor the
+    // cache lock should block the Tauri UI/IPC thread during combat bursts.
+    tauri::async_runtime::spawn_blocking(move || {
+        let revision = revision.load(Ordering::Acquire);
+        let mut cache = cache
+            .lock()
+            .map_err(|_| "Global combat status cache is unavailable".to_owned())?;
+        if full_combat {
+            cache.last_full_request = Some(Instant::now());
         }
-        _ => {
-            let fresh = data::global_combat_snapshot(&state.database)?;
-            *cache = Some((revision, Instant::now(), fresh.clone()));
-            fresh
-        }
-    };
-    drop(cache);
-    status["tasks"] =
-        serde_json::to_value(state.tasks.snapshot()).map_err(|error| error.to_string())?;
-    Ok(status)
+        // A visible popout and a non-combat main page must share one refresh,
+        // rather than replacing each other's cache with alternating payloads.
+        let load_full = full_combat
+            || cache
+                .last_full_request
+                .is_some_and(|last| last.elapsed() < Duration::from_secs(2));
+        let mut status = match cache.entry.as_ref() {
+            Some((cached_revision, captured_at, cached_full, cached))
+                if (!load_full || *cached_full)
+                    && (captured_at.elapsed()
+                        < Duration::from_millis(
+                            if load_full
+                                && cached["damageEncounters"].as_array().is_some_and(|rows| {
+                                    rows.iter().any(|row| {
+                                        row["liveChartCached"] == true && row["outcome"] == "active"
+                                    })
+                                })
+                            {
+                                400
+                            } else {
+                                750
+                            },
+                        )
+                        || (*cached_revision == revision
+                            && (captured_at.elapsed() < Duration::from_secs(1)
+                                || !live_dps_needs_decay(cached)))) =>
+            {
+                if !full_combat && *cached_full {
+                    data::compact_combat_projection(cached)
+                } else {
+                    cached.clone()
+                }
+            }
+            _ => {
+                let fresh = if model.enabled() {
+                    data::global_combat_snapshot_with_model(&database, load_full, Some(&model))?
+                } else {
+                    data::global_combat_snapshot_mode(&database, load_full)?
+                };
+                let response = if !full_combat && load_full {
+                    data::compact_combat_projection(&fresh)
+                } else {
+                    fresh.clone()
+                };
+                cache.entry = Some((revision, Instant::now(), load_full, fresh));
+                response
+            }
+        };
+        drop(cache);
+        status["tasks"] =
+            serde_json::to_value(tasks.snapshot()).map_err(|error| error.to_string())?;
+        Ok(status)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+fn live_dps_needs_decay(snapshot: &Value) -> bool {
+    snapshot["damageEncounters"].as_array().is_some_and(|rows| {
+        rows.iter().any(|row| {
+            row["outcome"] == "active"
+                && row["players"].as_array().is_some_and(|players| {
+                    players
+                        .iter()
+                        .any(|player| player["recentDamage12"].as_u64().unwrap_or_default() > 0)
+                })
+        })
+    })
 }
 
 #[tauri::command]
@@ -736,8 +884,18 @@ pub async fn mutate_app(
     request: MutationRequest,
 ) -> Result<Value, String> {
     let result = match request.action.as_str() {
-        "update.check" => services::check_for_update(&state.database),
-        "market.refresh" => services::refresh_market(&state.database),
+        "update.check" => {
+            let database = state.database.clone();
+            tauri::async_runtime::spawn_blocking(move || services::check_for_update(&database))
+                .await
+                .map_err(|error| error.to_string())?
+        }
+        "market.refresh" => {
+            let database = state.database.clone();
+            tauri::async_runtime::spawn_blocking(move || services::refresh_market(&database))
+                .await
+                .map_err(|error| error.to_string())?
+        }
         "modelPack.download" => {
             let database = state.database.clone();
             let tasks = state.tasks.clone();
@@ -967,14 +1125,59 @@ pub async fn mutate_app(
             .map_err(|error| error.to_string())??;
             serde_json::to_value(result).map_err(|error| error.to_string())
         }
-        "database.restore" => services::restore(
-            &state.database,
-            request
-                .payload
-                .get("path")
-                .and_then(Value::as_str)
-                .ok_or("path is required")?,
-        ),
+        "database.restore" => {
+            let selected = PathBuf::from(
+                request
+                    .payload
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .ok_or("path is required")?,
+            );
+            let target = state.database_path.clone();
+            if state.restore_in_progress.swap(true, Ordering::AcqRel) {
+                return Err("A database restore is already being prepared".into());
+            }
+            let tasks = state.tasks.clone();
+            let handle = app_handle.clone();
+            tasks.start(
+                "database-restore",
+                "Preparing database restore",
+                "Validating and copying selected backup",
+                None,
+            );
+            let _ = handle.emit("system-task-changed", "database-restore");
+            let result = tauri::async_runtime::spawn_blocking(move || {
+                let mut last_emit = Instant::now();
+                let result = database_restore::stage(&target, &selected, |done, total| {
+                    tasks.progress(
+                        "database-restore",
+                        "Copying backup pages",
+                        Some(done),
+                        Some(total),
+                    );
+                    if last_emit.elapsed() >= Duration::from_millis(250) || done == total {
+                        let _ = handle.emit("system-task-changed", "database-restore");
+                        last_emit = Instant::now();
+                    }
+                })
+                .map(|_| serde_json::json!({"restartRequired":true}));
+                tasks.finish(
+                    "database-restore",
+                    &result,
+                    "Backup staged; restarting safely",
+                );
+                let _ = handle.emit("system-task-changed", "database-restore");
+                result
+            })
+            .await
+            .unwrap_or_else(|error| Err(error.to_string()));
+            if result.is_ok() {
+                app_handle.request_restart();
+            } else {
+                state.restore_in_progress.store(false, Ordering::Release);
+            }
+            result
+        }
         _ => data::mutate(&state.database, &request.action, &request.payload),
     };
     if result.is_ok() {
@@ -1035,6 +1238,16 @@ pub fn reload_spell_catalog(state: tauri::State<'_, AppState>) -> SpellCatalogSt
 mod tests {
     use super::clear_current_group;
     use crate::infrastructure::database::Database;
+
+    #[test]
+    fn combat_cache_expires_when_active_recent_dps_can_decay() {
+        assert!(super::live_dps_needs_decay(
+            &serde_json::json!({"damageEncounters":[{"outcome":"active","players":[{"recentDamage12":120}]}]})
+        ));
+        assert!(!super::live_dps_needs_decay(
+            &serde_json::json!({"damageEncounters":[{"outcome":"active","players":[{"recentDamage12":0}]},{"outcome":"slain","players":[{"recentDamage12":120}]}]})
+        ));
+    }
 
     #[test]
     fn startup_clear_preserves_remembered_characters() {

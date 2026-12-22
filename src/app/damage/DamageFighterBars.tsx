@@ -53,7 +53,7 @@ export const spellEffectTitle=(metrics:DamageSpellMetric[])=>metrics.length
 
 export function DamageFighterBars({fighters}:{fighters:DamageFighterBarRow[]}){
  const maxDamage=Math.max(1,...fighters.map(fighter=>fighter.totalDamage));
- return <div className="meter-players">{fighters.map((fighter,index)=>{
+ return <div className={"meter-players"+(fighters.length>=40?" is-raid-ranking":"")}>{fighters.map((fighter,index)=>{
   const delta=fighter.contributionDelta||0,effect=fighter.effects;
   const damageFill=fighter.totalDamage/maxDamage*100;
   const damageLeader=fighter.totalDamage>0&&fighter.totalDamage===maxDamage;

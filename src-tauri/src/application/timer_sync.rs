@@ -14,8 +14,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::spawn_timers;
-use crate::infrastructure::database::Database;
+use super::{quakes, spawn_timers};
+use crate::{domain::log_events::QuakePhase, infrastructure::database::Database};
 
 const SERVICE: &str = "EverQuestLootTracker";
 const WEBHOOK_ACCOUNT: &str = "timer-sync-discord-webhook";
@@ -74,15 +74,17 @@ pub fn status(database: &Database) -> Result<TimerSyncStatus, String> {
         .map_err(|error| error.to_string())?;
     let delivered = connection
         .query_row(
-            "SELECT COUNT(*) FROM timer_sync_outbox WHERE sent_at IS NOT NULL",
+            "SELECT COUNT(*) FROM timer_sync_outbox WHERE sent_at IS NOT NULL AND last_error IS NULL",
             [],
             |row| row.get(0),
         )
         .map_err(|error| error.to_string())?;
     let last_delivered_at = connection
-        .query_row("SELECT MAX(sent_at) FROM timer_sync_outbox", [], |row| {
-            row.get::<_, Option<String>>(0)
-        })
+        .query_row(
+            "SELECT MAX(sent_at) FROM timer_sync_outbox WHERE last_error IS NULL",
+            [],
+            |row| row.get::<_, Option<String>>(0),
+        )
         .map_err(|error| error.to_string())?;
     let last_error = connection
         .query_row(
@@ -443,6 +445,20 @@ fn enqueue_snapshot(database: &Database) -> Result<(), String> {
     let client_id = client_id(database)?;
     let now = Local::now().to_rfc3339();
     let mut events = Vec::new();
+    let connection = database.connect().map_err(|error| error.to_string())?;
+    for server in quakes::SERVERS {
+        if let Some(quake) = quakes::recent(&connection, server)?
+            .into_iter()
+            .find(|entry| entry.phase == QuakePhase::Start)
+        {
+            // The first formatter skipped these reports but marked their IDs complete.
+            // A new ID allows the latest confirmed start to be sent after upgrade.
+            let id = event_id(&format!("quake-v2|{server}|{}", quake.happened_at));
+            let payload = serde_json::to_value(quake).map_err(|error| error.to_string())?;
+            events.push((id, "quake", payload));
+        }
+    }
+    drop(connection);
     if let Some(timers) = snapshot.get("timers").and_then(Value::as_array) {
         for timer in timers {
             if timer.get("originKind").and_then(Value::as_str) == Some("botActivity") {
@@ -607,8 +623,8 @@ fn complete_invalid(database: &Database, id: &str, reason: &str) -> Result<(), S
         .connect()
         .map_err(|error| error.to_string())?
         .execute(
-            "UPDATE timer_sync_outbox SET sent_at=CURRENT_TIMESTAMP,attempts=attempts+1,last_error=NULL WHERE event_id=?",
-            [id],
+            "UPDATE timer_sync_outbox SET sent_at=CURRENT_TIMESTAMP,attempts=attempts+1,last_error=? WHERE event_id=?",
+            params![reason, id],
         )
         .map_err(|error| error.to_string())?;
     Ok(())
@@ -629,12 +645,32 @@ fn discord_markdown(envelope: &Value) -> Result<String, String> {
     let content = match kind {
         "timer" => timer_markdown(payload, event_id)?,
         "global" => global_markdown(payload, event_id)?,
+        "quake" => quake_markdown(payload, event_id)?,
         _ => return Err(format!("Unsupported timer sync event kind: {kind}")),
     };
     if content.chars().count() > 1900 {
         return Err("The formatted Discord timer message is too long".into());
     }
     Ok(content)
+}
+
+fn quake_markdown(quake: &Value, event_id: &str) -> Result<String, String> {
+    let server = quake
+        .get("server")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if !quakes::SERVERS.contains(&server)
+        || quake.get("phase").and_then(Value::as_str) != Some("start")
+    {
+        return Err("Invalid quake observation".into());
+    }
+    let time = quake
+        .get("happenedAt")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| "Quake observation is missing its timestamp".to_owned())?;
+    Ok(format!(
+        "### Quake started\n> `Server` {server}\n> `Started` <t:{time}:F> (<t:{time}:R>)\n-# {MESSAGE_MARKER}:{event_id}"
+    ))
 }
 
 fn timer_markdown(timer: &Value, event_id: &str) -> Result<String, String> {
@@ -911,6 +947,25 @@ mod tests {
             event_id("timer|lodizal|iceclad|2026-11-18T11:00:00Z")
         );
         assert_eq!(first.len(), 64);
+    }
+
+    #[test]
+    fn serialized_quake_start_becomes_a_bot_compatible_discord_report() {
+        let id = event_id("quake-v2|Green|1796927046");
+        let payload = quakes::QuakeObservation {
+            server: "Green".into(),
+            phase: QuakePhase::Start,
+            happened_at: 1796927046,
+        };
+        let mut envelope = json!({ "eventId": id, "kind": "quake", "payload": payload });
+        assert_eq!(
+            discord_markdown(&envelope).unwrap(),
+            format!(
+                "### Quake started\n> `Server` Green\n> `Started` <t:1796927046:F> (<t:1796927046:R>)\n-# ELT_TIMER_V1:{id}"
+            )
+        );
+        envelope["payload"]["phase"] = json!("warning");
+        assert!(discord_markdown(&envelope).is_err());
     }
 
     #[test]

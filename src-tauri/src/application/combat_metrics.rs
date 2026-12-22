@@ -207,6 +207,18 @@ pub(super) fn insert_or_get_damage_encounter(
     {
         return Ok(id);
     }
+    // A plain historical pass may already have closed this fight without
+    // spell attribution. A later replay can discover damage or a landing
+    // inside the original encounter's offset range. Seek to its nearest
+    // preceding fight, then check the range; do not scan historical rows.
+    let previous = connection.prepare_cached(
+        "SELECT id,last_source_offset FROM damage_encounters WHERE source_file=? AND character_name=? COLLATE NOCASE AND mob_name=? COLLATE NOCASE AND first_source_offset<=?4 ORDER BY first_source_offset DESC LIMIT 1"
+    ).map_err(|error|error.to_string())?.query_row(
+        params![source,character,mob_name,source_offset], |row| Ok((row.get::<_,i64>(0)?,row.get::<_,i64>(1)?)),
+    ).optional().map_err(|error|error.to_string())?;
+    if let Some((id, _)) = previous.filter(|(_, last)| *last >= source_offset) {
+        return Ok(id);
+    }
     let inserted = connection
         .execute(
             "INSERT OR IGNORE INTO damage_encounters(
@@ -258,34 +270,53 @@ pub fn load_recent_damage_for_encounters(
     connection: &Connection,
     encounter_ids: &[i64],
 ) -> Result<HashMap<i64, HashMap<String, u64>>, String> {
+    let cutoff: String = connection
+        .query_row(
+            "SELECT datetime('now','localtime','-12 seconds')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| error.to_string())?;
+    load_recent_damage_for_encounters_at(connection, encounter_ids, &cutoff)
+}
+
+pub(super) fn load_recent_damage_for_encounters_at(
+    connection: &Connection,
+    encounter_ids: &[i64],
+    active_cutoff: &str,
+) -> Result<HashMap<i64, HashMap<String, u64>>, String> {
     let mut by_encounter: HashMap<i64, HashMap<String, u64>> = HashMap::new();
     for chunk in encounter_ids.chunks(QUERY_CHUNK_SIZE) {
-        let placeholders = std::iter::repeat_n("?", chunk.len())
+        let placeholders = (2..chunk.len() + 2)
+            .map(|index| format!("?{index}"))
             .collect::<Vec<_>>()
             .join(",");
         let sql = format!(
             "SELECT event.encounter_id,event.attacker_name,SUM(event.damage)
-             FROM damage_events event
-             JOIN damage_encounters encounter ON encounter.id=event.encounter_id
-             WHERE event.encounter_id IN ({placeholders})
-               AND datetime(event.happened_at)>=datetime(
-                   CASE WHEN encounter.outcome='active' THEN datetime('now','localtime')
-                        ELSE encounter.last_damage_at END,
-                   '-12 seconds'
-               )
+             FROM damage_encounters encounter
+             CROSS JOIN damage_events event INDEXED BY idx_damage_events_encounter_time
+             WHERE encounter.id IN ({placeholders}) AND event.encounter_id=encounter.id
+               AND event.happened_at>=CASE WHEN encounter.outcome='active' THEN ?1 ELSE datetime(encounter.last_damage_at,'-12 seconds') END
+               AND datetime(event.happened_at)>=CASE WHEN encounter.outcome='active' THEN ?1 ELSE datetime(encounter.last_damage_at,'-12 seconds') END
              GROUP BY event.encounter_id,event.attacker_name COLLATE NOCASE"
         );
         let mut statement = connection
             .prepare(&sql)
             .map_err(|error| error.to_string())?;
         let rows = statement
-            .query_map(params_from_iter(chunk.iter().copied()), |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, u64>(2)?,
-                ))
-            })
+            .query_map(
+                params_from_iter(
+                    std::iter::once(&active_cutoff as &dyn rusqlite::ToSql)
+                        .chain(chunk.iter().map(|id| id as &dyn rusqlite::ToSql)),
+                ),
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, u64>(2)?,
+                    ))
+                },
+            )
             .map_err(|error| error.to_string())?;
         for row in rows {
             let (encounter_id, attacker, damage) = row.map_err(|error| error.to_string())?;
@@ -361,12 +392,12 @@ pub fn load_activity_for_encounters(
             .collect::<Vec<_>>()
             .join(",");
         let sql = format!(
-            "SELECT id,encounter_id,spell_name,target_name,caster_name,source_kind,source_name,happened_at
-             FROM (
-                SELECT id,encounter_id,spell_name,target_name,caster_name,source_kind,source_name,happened_at,
-                       ROW_NUMBER() OVER(PARTITION BY encounter_id ORDER BY happened_at DESC,id DESC) AS position
-                FROM combat_spell_activity WHERE encounter_id IN ({placeholders})
-             ) WHERE position<=24 ORDER BY encounter_id,happened_at DESC,id DESC"
+            "SELECT a.id,a.encounter_id,a.spell_name,a.target_name,a.caster_name,a.source_kind,a.source_name,a.happened_at
+             FROM damage_encounters e CROSS JOIN combat_spell_activity a
+             WHERE e.id IN ({placeholders}) AND a.id IN (
+                SELECT id FROM combat_spell_activity INDEXED BY idx_combat_spell_activity_encounter
+                WHERE encounter_id=e.id ORDER BY happened_at DESC,id DESC LIMIT 24
+             ) ORDER BY a.encounter_id,a.happened_at DESC,a.id DESC"
         );
         let mut statement = connection
             .prepare(&sql)
@@ -1061,6 +1092,23 @@ mod tests {
         assert_eq!(row.caster_name, "Judoku");
         assert_eq!(row.source_kind, "item_click");
         assert_eq!(row.source_name.as_deref(), Some("Great Spear of Dawn"));
+        connection.execute(
+            "WITH RECURSIVE numbers(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM numbers WHERE n<100)
+             INSERT INTO combat_spell_activity(encounter_id,spell_name,target_name,caster_name,source_kind,happened_at,source_file,landing_source_offset)
+             SELECT ?,'Dawncall','Target','Judoku','proc','2026-09-06 10:00:03','test',100+n FROM numbers",
+            [encounter_id],
+        ).unwrap();
+        let activity =
+            load_activity_for_encounters(&connection, &[encounter_id, encounter_id + 1]).unwrap();
+        let expected = connection.prepare("SELECT id FROM combat_spell_activity WHERE encounter_id=? ORDER BY happened_at DESC,id DESC LIMIT 24").unwrap().query_map([encounter_id], |row| row.get::<_, i64>(0)).unwrap().collect::<Result<Vec<_>,_>>().unwrap();
+        assert_eq!(
+            activity[&encounter_id]
+                .iter()
+                .map(|row| row.id)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(activity.len(), 1);
     }
     #[test]
     fn correcting_a_pet_target_merges_existing_mob_fight_without_losing_metrics() {

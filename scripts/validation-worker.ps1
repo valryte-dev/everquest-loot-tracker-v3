@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [ValidateSet("Frontend", "Full", "Standalone", "All", "Smoke", "SpellCatalogLive")]
+    [ValidateSet("Frontend", "Rust", "Full", "Standalone", "All", "Smoke", "SpellCatalogLive", "IngestionBenchmark")]
     [string]$Mode = "Full",
     [ValidateRange(1, 4)]
     [int]$Jobs = 2,
@@ -20,6 +20,9 @@ $current = Get-Process -Id $PID
 $current.PriorityClass = "Normal"
 
 $env:CARGO_BUILD_JOBS = [string]$Jobs
+# Cargo's --jobs controls compilation, not the Rust test harness. Without
+# this independent cap the harness can start one test per logical core.
+$env:RUST_TEST_THREADS = [string]$Jobs
 $env:RAYON_NUM_THREADS = [string]$Jobs
 $env:GOMAXPROCS = [string]$Jobs
 $env:CARGO_TARGET_DIR = if ($TargetDir) {
@@ -41,6 +44,26 @@ $startedAt = (Get-Date).ToUniversalTime()
 try {
     if ($Mode -eq "Smoke") {
         Write-Output "Background validation worker ready: priority=$($current.PriorityClass), jobs=$Jobs"
+    }
+    if ($Mode -eq "Rust") {
+        Push-Location -LiteralPath (Join-Path $repoRoot "src-tauri")
+        try {
+            $rustArguments = @("test", "--lib", "--jobs", [string]$Jobs)
+            if ($TestPath) { $rustArguments += $TestPath }
+            Invoke-ValidationStep "Rust focused library tests" { & cargo @rustArguments -- --nocapture }
+        } finally {
+            Pop-Location
+        }
+    }
+    if ($Mode -eq "IngestionBenchmark") {
+        $env:ELT_INGESTION_METRICS = "1"
+        $benchmarkTest = if ($TestPath) { $TestPath } else { "application::runtime::ingestion_benchmark::mixed_live_ingestion_baseline" }
+        Push-Location -LiteralPath (Join-Path $repoRoot "src-tauri")
+        try {
+            Invoke-ValidationStep "Production ingestion benchmark" { & cargo test --release --lib $benchmarkTest --jobs $Jobs -- --ignored --exact --nocapture }
+        } finally {
+            Pop-Location
+        }
     }
     if ($Mode -eq "SpellCatalogLive") {
         Push-Location -LiteralPath (Join-Path $repoRoot "src-tauri")
@@ -72,7 +95,7 @@ try {
     [IO.File]::WriteAllText($ResultPath, ($result | ConvertTo-Json), (New-Object System.Text.UTF8Encoding($false)))
     exit 0
 } catch {
-    Write-Error $_
+    Write-Error $_ -ErrorAction Continue
     $result = [ordered]@{ status = "failed"; mode = $Mode; jobs = $Jobs; message = $_.Exception.Message; startedAt = $startedAt.ToString("o"); finishedAt = (Get-Date).ToUniversalTime().ToString("o") }
     [IO.File]::WriteAllText($ResultPath, ($result | ConvertTo-Json), (New-Object System.Text.UTF8Encoding($false)))
     exit 1

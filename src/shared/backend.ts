@@ -1,5 +1,6 @@
 import type { ExperienceCapturePreview, ExperienceGaugeRegion, ExperienceHistoryRebuildResult, ExperienceReading, ExperienceTrackingSnapshot, FriendsEditResult, FriendsSyncResult, FriendsSyncSnapshot } from "./contracts";
 import type { TimerSyncStatus } from "./contracts";
+import type { DamageMeterSnapshot, MomentumDamageBucket, IngestionDiagnosticsSnapshot } from "./contracts";
 import { invoke } from "@tauri-apps/api/core";
 import type { ActivityHistorySnapshot, AppSnapshot, BootstrapStatus, DamageEncounterDetail, DatabaseCleanupPreview, DatabaseStats, DeathReportDetail, DiagnosticsReport, GlobalStatusSnapshot, SpellCatalogStatus, SpellInfo, DotTrainingReport, ChTrainingReport, ReplayFile, ReplayFileEntry, ClericHealReplayCall, ClericHealReplayFile, ClericHealReplayEntry, ProcCoachStatus, ProcCoachReview, ProcCoachSavedReview, FightPurgePreview, ProtectedFight, ProcEvidenceReport, ModelPackStatus, WardrobeCatalogItem, WardrobeSetItem, WardrobeSetSummary, SpawnKillScanOptions, SpawnKillScanResult, SpawnTimerCatalogImportResult, SpawnTimerLookupResult, SpawnTimerOverride, SpawnTimerSnapshot, MapSnapshot, PortraitProviderStatus, PortraitProject, PortraitGenerateRequest, PortraitGenerateResult, PortraitRefineResult } from "./contracts";
 
@@ -8,6 +9,8 @@ const previewSnapshot:AppSnapshot={settings:{theme:"midnight",merchant_mode_enab
 const desktop=()=>"__TAURI_INTERNALS__" in window;
 export const bootstrapStatus=()=>desktop()?invoke<BootstrapStatus>("bootstrap_status"):Promise.resolve(previewStatus);
 export const getDiagnosticsReport=()=>desktop()?invoke<DiagnosticsReport>("diagnostics_report"):Promise.resolve({generatedAt:new Date().toISOString(),compactText:"Desktop diagnostics are available in the installed app.",fullText:"Desktop diagnostics are available in the installed app.",logDirectory:""});
+export const getIngestionDiagnostics=()=>desktop()?invoke<IngestionDiagnosticsSnapshot>("ingestion_diagnostics"):Promise.reject(new Error("Log ingestion diagnostics require the desktop app."));
+export const setIngestionDiagnostics=(enabled:boolean)=>desktop()?invoke<void>("ingestion_diagnostics_set_enabled",{enabled}):Promise.reject(new Error("Log ingestion diagnostics require the desktop app."));
 export const recordClientDiagnostic=(kind:string,message:string,stack?:string)=>desktop()?invoke<void>("record_client_diagnostic",{kind,message,stack:stack||null}).catch(()=>undefined):Promise.resolve();
 export const getModelPackStatus=():Promise<ModelPackStatus>=>desktop()?invoke<ModelPackStatus>("model_pack_status"):Promise.resolve({installed:false,valid:false,latestVersion:"7",updateAvailable:false,modelCount:0,fileCount:0,bytes:0});
 export const getFriendsSyncSnapshot=():Promise<FriendsSyncSnapshot>=>desktop()?invoke<FriendsSyncSnapshot>("friends_sync_snapshot"):Promise.reject(new Error("Friends sync is available in the desktop app."));
@@ -64,10 +67,12 @@ export const getDatabaseStats=()=>desktop()?invoke<DatabaseStats>("database_stat
 export const getCombatCleanupPreview=(keepDays:number)=>desktop()?invoke<DatabaseCleanupPreview>("database_cleanup_preview",{keepDays}):Promise.reject(new Error("Cleanup previews are available in the desktop app."));export const getRevision=()=>desktop()?invoke<number>("app_revision"):Promise.resolve(0);
 export const getFightPurgePreview=(keepDays:number)=>desktop()?invoke<FightPurgePreview>("database_fight_purge_preview",{keepDays}):Promise.reject(new Error("Fight purge previews are available in the desktop app."));
 export const getProtectedFights=()=>desktop()?invoke<ProtectedFight[]>("database_protected_fights"):Promise.resolve([]);
-export const getGlobalStatus=():Promise<GlobalStatusSnapshot>=>desktop()?invoke<GlobalStatusSnapshot>("global_status_snapshot"):Promise.resolve({tasks:[],damageEncounters:[]});
+export const getGlobalStatus=(fullCombat=true):Promise<GlobalStatusSnapshot>=>desktop()?invoke<GlobalStatusSnapshot>("global_status_snapshot",{fullCombat}):Promise.resolve({tasks:[],damageEncounters:[]});
 export const getDeathReportDetails=(id:number)=>desktop()?invoke<DeathReportDetail>("death_report_details",{id}):Promise.reject(new Error("Death reports are available in the desktop app."));
 export const getDamageEncounterDetails=(id:number)=>desktop()?invoke<DamageEncounterDetail>("damage_encounter_details",{id}):Promise.reject(new Error("Damage encounters are available in the desktop app."));
 export const getDamageEncounterTelemetry=(id:number)=>desktop()?invoke<DamageEncounterDetail["events"]>("damage_encounter_telemetry",{id}):Promise.resolve([]);
+export const getDamageMeterSnapshot=(id:number,names:string[])=>desktop()?invoke<DamageMeterSnapshot>("damage_meter_snapshot",{id,names}):Promise.resolve({timeline:[],cumulative:[],directSpells:[]});
+export const getDamageMomentumSnapshot=(id:number)=>desktop()?invoke<MomentumDamageBucket[]>("damage_momentum_snapshot",{id}):Promise.resolve([]);
 export const getDamageProcEvidence=(encounterId:number,playerName:string)=>desktop()?invoke<ProcEvidenceReport>("damage_proc_evidence",{encounterId,playerName}):Promise.reject(new Error("Proc evidence is available in the desktop app."));
 export const mutate=async(action:string,payload:Record<string,unknown>={})=>desktop()?invoke<unknown>("mutate_app",{request:{action,payload}}):null;
 export const getSpellInfo=(spellName:string)=>desktop()?invoke<SpellInfo>("spell_info",{spellName}):Promise.reject(new Error("Spell information is available in the desktop app."));

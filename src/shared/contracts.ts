@@ -1,5 +1,14 @@
 export interface BootstrapStatus { appVersion:string; platform:string; databasePath:string; databaseReady:boolean; schemaVersion:number; legacyDatabase:boolean }
 export interface DiagnosticsReport { generatedAt:string; compactText:string; fullText:string; logDirectory:string }
+export interface IngestionDiagnosticsSnapshot {
+ enabled:boolean; committedBatches:number; failedBatches:number; completeLines:number; lastBatchLines:number;
+ writerWaitP95UpperMs:number|null; transactionP95UpperMs:number|null; maxWriterHoldMs:number;
+ chartReadPriority:boolean; chartWriterYields:number; chartWriterYieldMs:number; chartBacklogPreemptions:number;
+ liveModel?:{served:number;fallback:number;seeded:number}|null;
+ serviceLinesPerSecond:number; recentLinesPerSecond:number; recentRates:number[]; lastCommitAgeSeconds:number|null;
+ notifications:number; coalescedNotifications:number; activeLog:string|null; committedOffset:number|null;
+ fileSize:number|null; backlogBytes:number|null; databaseBytes:number; walBytes:number;
+}
 export interface FriendsSyncCharacter { character:string; server:string; fileName:string; friends:string[]; hasFriendsSection:boolean }
 export interface FriendsSyncSnapshot { directory:string; characters:FriendsSyncCharacter[] }
 export interface FriendsEditResult { sourceCharacter:string; friendCount:number; backupPath:string }
@@ -8,7 +17,7 @@ export interface ModelPackStatus { installed:boolean; valid:boolean; latestVersi
 export interface Member { id:number; name:string; active:boolean }
 export interface QuestUsage { entryId:number; category:"plane_of_sky"|"velious_armor"|"epic"; className:string; questName:string; rewardName:string; rewardItemId?:number; rewardIconId?:number; slot:string; faction:string; sourceUrl:string }
 export interface Loot { id:number; happenedAt:string; itemName:string; itemId?:number; mobName?:string; looterName?:string; valuePp?:number; valueBasis?:string; valueSamples?:number; splitListed:boolean; attendees:string[]; questUses:QuestUsage[] }
-export interface Split { key:string; itemName:string; addedAt:string; mobName?:string; looterName?:string; payoutValuePp?:number; marketValuePp?:number; marketValueBasis?:string; marketValueSamples?:number; attendees:string[] }
+export interface Split { key:string; itemName:string; itemId?:number|null; addedAt:string; mobName?:string; looterName?:string; payoutValuePp?:number; marketValuePp?:number; marketValueBasis?:string; marketValueSamples?:number; attendees:string[] }
 export interface SplitSaleReconciliationSale { key:string; valuePp:number; note:string }
 export interface SplitSaleReconciliationRequest { sales:SplitSaleReconciliationSale[] }
 export interface TrackedLoot { id:number; sourceLootId?:number; happenedAt:string; trackedAt:string; itemName:string; mobName?:string; looterName?:string; valuePp?:number; valueBasis?:string; valueSamples?:number; attendees:string[] }
@@ -28,7 +37,8 @@ export interface SpawnTimerCatalogImportResult { imported:number; total:number }
 export interface SpawnKillScanMob { nickname:string; mobName:string; zoneName?:string }
 export interface SpawnKillScanOptions { activeCharacter?:string; characters:string[]; mobs:SpawnKillScanMob[] }
 export interface SpawnKillScanResult { nickname:string; mobName:string; character:string; killedAt:string; zoneName?:string; sourceKind:"confirmedKill"|"timerTrigger"|"combatRecord"; encounterId?:number }
-export interface SpawnTimerSnapshot { generatedAt:string; lingerSeconds:number; timers:SpawnTimer[]; globalTimers:GlobalSpawnTimer[]; catalog:SpawnCatalogSummary }
+export interface QuakeObservation { server:string; phase:"warning"|"start"; happenedAt:number }
+export interface SpawnTimerSnapshot { generatedAt:string; lingerSeconds:number; timers:SpawnTimer[]; globalTimers:GlobalSpawnTimer[]; quakeObservations?:QuakeObservation[]; catalog:SpawnCatalogSummary }
 export interface TimerSyncStatus { configured:boolean; enabled:boolean; discordHandle?:string; discordUserId?:string; discordAvatarUrl?:string; discordPaired:boolean; oauthPending:boolean; oauthError?:string; pending:number; delivered:number; lastDeliveredAt?:string; lastError?:string }
 export interface ExperienceGaugeRegion { x:number; y:number; width:number; height:number }
 export interface ExperienceCapturePreview { title:string; width:number; height:number; dataUrl:string; rawPercent?:number; adjustedPercent?:number; confidence?:number }
@@ -62,8 +72,14 @@ export interface ProcEvidenceOccurrence { id:number; spellName:string; targetNam
 export interface ProcEvidenceReport { encounterId:number; playerName:string; occurrences:ProcEvidenceOccurrence[] }
 export interface TrackedSpellActivity { id:number; spellName:string; targetName:string; casterName:string; sourceKind:"direct"|"proc"|"item_click"|"unknown"; sourceName?:string; happenedAt:string }
 export interface ActiveDot { id:number; spellName:string; targetName:string; casterName:string; attributionMethod:"item_glow"|"direct_cast"|"proc"|"next_attack"|"unknown"; landedAt:string; expiresAt:string; damagePerTick:number; tickIntervalSeconds:number; totalTicks:number; ticksApplied:number; inferenceEnabled:boolean; status:string }
-export interface DamageEncounter { id:number; character:string; mobName:string; startedAt:string; endedAt?:string; lastDamageAt:string; totalDamage:number; meleeDamage:number; spellDamage:number; hitCount:number; maxHit:number; incomingDamage?:number; incomingHitCount?:number; incomingMaxHit?:number; procCount?:number; directProcDamage?:number; dotDamage?:number; procDotDamage?:number; totalProcDamage?:number; spellMetrics?:DamageSpellMetric[]; trackedSpells?:TrackedSpellActivity[]; outcome:"active"|"slain"|"playerDeath"|"disengaged"; sourceFile:string; weapons:string[]; players:DamageParticipant[]; damageTargets?:DamageTarget[]; activeDots?:ActiveDot[]; isProtected?:boolean; protectedAt?:string }
+export interface DamageEncounter { id:number; character:string; mobName:string; startedAt:string; endedAt?:string; lastDamageAt:string; totalDamage:number; meleeDamage:number; spellDamage:number; hitCount:number; maxHit:number; incomingDamage?:number; incomingHitCount?:number; incomingMaxHit?:number; procCount?:number; directProcDamage?:number; dotDamage?:number; procDotDamage?:number; totalProcDamage?:number; spellMetrics?:DamageSpellMetric[]; trackedSpells?:TrackedSpellActivity[]; outcome:"active"|"slain"|"playerDeath"|"disengaged"; sourceFile:string; weapons:string[]; players:DamageParticipant[]; damageTargets?:DamageTarget[]; activeDots?:ActiveDot[]; isProtected?:boolean; protectedAt?:string; liveChartCached?:boolean }
 export interface DamageEvent { id:number; happenedAt:string; attacker:string; damageType:"melee"|"spell"; source?: "explicit"|"dot"|"proc"; attack:string; damage:number; primaryWeapon?:string; primaryItemId?:number; secondaryWeapon?:string; secondaryItemId?:number }
+export interface MeterDamageBucket {happenedAt:string;attacker:string;damage:number}
+export interface MomentumDamageBucket {happenedAt:string;groupDamage:number;personalDamage:number}
+export interface MeterSecondDamageBucket {second:number;attacker:string;damage:number}
+export interface MeterTrendPoint {second:number;totals:Record<string,number>}
+export interface MeterDirectSpellTotal {attacker:string;count:number;damage:number}
+export interface DamageMeterSnapshot {timeline:MeterSecondDamageBucket[];cumulative:MeterTrendPoint[];directSpells:MeterDirectSpellTotal[]}
 export interface DamageAttackTypeMetric { attack:string; damageType:"melee"|"spell"; totalDamage:number; hitCount:number; maxHit:number }
 export interface IncomingDamageEvent { id:number; happenedAt:string; attacker:string; target:string; attack:string; damage:number }
 export interface DamageEncounterDetail extends DamageEncounter { events:DamageEvent[]; incomingEvents:IncomingDamageEvent[] }

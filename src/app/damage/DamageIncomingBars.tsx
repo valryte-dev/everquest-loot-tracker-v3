@@ -12,7 +12,7 @@ export function IncomingDamageTotal({totalDamage,durationSeconds}:{totalDamage:n
 export function DamageIncomingBars({targets,activeCharacter}:{targets:IncomingTarget[];activeCharacter:string}){
  const maxDamage=Math.max(1,...targets.map(target=>target.totalDamage));
  if(!targets.length)return <div className="meter-incoming-empty">No incoming damage yet.</div>;
- return <div className="meter-incoming-bars">{targets.map((target,index)=>{
+ return <div className={"meter-incoming-bars"+(targets.length>=40?" is-raid-ranking":"")}>{targets.map((target,index)=>{
   const fill=target.totalDamage/maxDamage*100;
   const mine=target.name.toLowerCase()===activeCharacter.toLowerCase();
   return <article key={target.name} className={`${mine?" is-me":""}${target.totalDamage===maxDamage?" is-damage-leader":""}`} style={{"--meter-color":damageBarColors[index%damageBarColors.length]} as CSSProperties}>

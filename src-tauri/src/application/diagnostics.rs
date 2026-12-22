@@ -48,6 +48,26 @@ pub fn report(database: &Database) -> Result<DiagnosticsReport, String> {
             file_lines.join("\n")
         }
     ));
+    // An explicitly requested report can inspect the small cursor registry.
+    // Do not add this to the recurring telemetry or live combat queries.
+    let coverage = database
+        .connect()
+        .map_err(|error| error.to_string())
+        .and_then(|connection| super::log_source_identity::audit_coverage(&connection));
+    sections.push(match coverage {
+        Ok(audit) => format!(
+            "Log source coverage (read-only metadata audit; not an activation check)\nMatching legacy cursors: {}/{}\nUnmatched legacy cursors: {}\nMatching but unverified bootstrap cursors: {}\nAmbiguous physical paths: {}\nGenerations with recorded disagreements: {}\nIncomplete generation metadata: {}\nProposed opaque namespaces: {}\nProduction writer remains legacy; file identity validation and copied-database recovery are separate requirements.",
+            audit.matching_cursors,
+            audit.legacy_cursors,
+            audit.legacy_cursors.saturating_sub(audit.matching_cursors),
+            audit.unverified_bootstraps,
+            audit.ambiguous_paths,
+            audit.mismatched_generations,
+            audit.incomplete_generations,
+            audit.opaque_namespaces,
+        ),
+        Err(error) => format!("Log source coverage unavailable: {error}"),
+    });
     let full_text = sections.join("\n\n");
     let compact_text = compact_report(&generated_at, &database_lines, &file_lines);
     Ok(DiagnosticsReport {
