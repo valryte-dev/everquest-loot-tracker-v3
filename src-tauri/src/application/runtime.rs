@@ -2282,6 +2282,7 @@ fn scan_damage_batch(
                     &source,
                     line_offset as i64,
                     envelope,
+                    line,
                     &character,
                     event.as_ref(),
                 )?;
@@ -3096,6 +3097,7 @@ fn record_damage_event_impl(
                 "SELECT spell_name,source_kind FROM combat_spell_activity
                  WHERE source_file=? AND target_name=? COLLATE NOCASE
                    AND caster_name=? COLLATE NOCASE AND happened_at BETWEEN ? AND ?
+                   AND landing_source_offset < ?
                    AND source_kind IN ('direct','item_click','proc')
                  ORDER BY happened_at DESC,id DESC LIMIT 1",
                 params![
@@ -3103,7 +3105,8 @@ fn record_damage_event_impl(
                     mob_name,
                     character,
                     window_start.to_string(),
-                    happened_at.to_string()
+                    happened_at.to_string(),
+                    source_offset
                 ],
                 |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
             )
@@ -3913,6 +3916,7 @@ fn process_log_batch(
                     source_file,
                     line_offset as i64,
                     envelope,
+                    line,
                     &character,
                     event.as_ref(),
                 )? > 0;

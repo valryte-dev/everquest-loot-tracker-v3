@@ -44,10 +44,40 @@ pub struct MeterDirectSpellTotal {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct MeterDirectSpellBreakdown {
+    attacker: String,
+    spell_name: String,
+    count: u64,
+    damage: u64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DamageMeterSnapshot {
     pub(super) timeline: Vec<MeterSecondDamageBucket>,
     pub(super) cumulative: Vec<MeterTrendPoint>,
     pub(super) direct_spells: Vec<MeterDirectSpellTotal>,
+    pub(super) direct_spell_breakdown: Vec<MeterDirectSpellBreakdown>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectSpellSnapshot {
+    direct_spells: Vec<MeterDirectSpellTotal>,
+    direct_spell_breakdown: Vec<MeterDirectSpellBreakdown>,
+}
+
+pub(super) fn load_direct_spell_snapshot(
+    database: &Database,
+    id: i64,
+) -> Result<DirectSpellSnapshot, String> {
+    let _chart_read = database.begin_chart_read();
+    let connection = database.connect().map_err(|error| error.to_string())?;
+    let (direct_spells, direct_spell_breakdown) = load_direct_spells(&connection, id)?;
+    Ok(DirectSpellSnapshot {
+        direct_spells,
+        direct_spell_breakdown,
+    })
 }
 
 pub fn load_momentum(database: &Database, id: i64) -> Result<Vec<MomentumDamageBucket>, String> {
@@ -196,7 +226,7 @@ pub fn load(
     id: i64,
     names: Vec<String>,
 ) -> Result<DamageMeterSnapshot, String> {
-    load_inner(database, id, names, None)
+    load_inner(database, id, names, None, true)
 }
 
 pub(super) fn load_with_model(
@@ -205,7 +235,16 @@ pub(super) fn load_with_model(
     names: Vec<String>,
     model: &LiveCombatModel,
 ) -> Result<DamageMeterSnapshot, String> {
-    load_inner(database, id, names, Some(model))
+    load_inner(database, id, names, Some(model), true)
+}
+
+pub(super) fn load_charts(
+    database: &Database,
+    id: i64,
+    names: Vec<String>,
+    model: Option<&LiveCombatModel>,
+) -> Result<DamageMeterSnapshot, String> {
+    load_inner(database, id, names, model, false)
 }
 
 fn load_inner(
@@ -213,6 +252,7 @@ fn load_inner(
     id: i64,
     names: Vec<String>,
     model: Option<&LiveCombatModel>,
+    include_direct_spells: bool,
 ) -> Result<DamageMeterSnapshot, String> {
     let _chart_read = database.begin_chart_read();
     if names.len() > 6 || names.iter().any(|name| name.is_empty() || name.len() > 256) {
@@ -299,37 +339,60 @@ fn load_inner(
     } else {
         (Vec::new(), Vec::new())
     };
-    let direct_spells = load_direct_spells(&transaction, id)?;
+    let (direct_spells, direct_spell_breakdown) = if include_direct_spells {
+        load_direct_spells(&transaction, id)?
+    } else {
+        (Vec::new(), Vec::new())
+    };
     transaction.commit().map_err(|error| error.to_string())?;
     Ok(DamageMeterSnapshot {
         timeline,
         cumulative,
         direct_spells,
+        direct_spell_breakdown,
     })
 }
 
 fn load_direct_spells(
     connection: &Connection,
     id: i64,
-) -> Result<Vec<MeterDirectSpellTotal>, String> {
+) -> Result<(Vec<MeterDirectSpellTotal>, Vec<MeterDirectSpellBreakdown>), String> {
+    // Group the existing indexed candidate read by spell as well as caster.
+    // Derive the old per-caster totals from these same groups; no second scan
+    // or per-hit write is needed for the new ranking.
     let mut statement = connection.prepare(
-            "SELECT COALESCE(e.attacker_name,f.character_name,'Unknown'),COUNT(*),SUM(e.damage)
+            "SELECT COALESCE(e.attacker_name,f.character_name,'Unknown'),e.attack_kind,COUNT(*),SUM(e.damage)
              FROM damage_events e INDEXED BY idx_damage_events_meter_direct_spell JOIN damage_encounters f ON f.id=e.encounter_id
              WHERE e.encounter_id=?1 AND e.damage_type='spell' AND lower(substr(e.source_file,1,6))<>'dot://' AND lower(substr(e.source_file,1,7))<>'proc://'
                AND e.id NOT IN (SELECT damage_event_id FROM proc_occurrences WHERE encounter_id=?1 AND damage_event_id IS NOT NULL)
-             GROUP BY TRIM(COALESCE(e.attacker_name,f.character_name,'Unknown')) COLLATE NOCASE"
+             GROUP BY TRIM(COALESCE(e.attacker_name,f.character_name,'Unknown')) COLLATE NOCASE,e.attack_kind COLLATE NOCASE"
         ).map_err(|error|error.to_string())?;
     let rows = statement
         .query_map([id], |row| {
-            Ok(MeterDirectSpellTotal {
+            Ok(MeterDirectSpellBreakdown {
                 attacker: row.get(0)?,
-                count: row.get(1)?,
-                damage: row.get(2)?,
+                spell_name: row.get(1)?,
+                count: row.get(2)?,
+                damage: row.get(3)?,
             })
         })
         .map_err(|error| error.to_string())?;
-    rows.collect::<Result<Vec<_>, _>>()
-        .map_err(|error| error.to_string())
+    let breakdown = rows
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string())?;
+    let mut totals = BTreeMap::<String, MeterDirectSpellTotal>::new();
+    for row in &breakdown {
+        let total = totals
+            .entry(row.attacker.trim().to_ascii_lowercase())
+            .or_insert_with(|| MeterDirectSpellTotal {
+                attacker: row.attacker.clone(),
+                count: 0,
+                damage: 0,
+            });
+        total.count += row.count;
+        total.damage += row.damage;
+    }
+    Ok((totals.into_values().collect(), breakdown))
 }
 
 #[cfg(test)]
@@ -822,6 +885,74 @@ mod tests {
         println!(
             "RAID_CHART_BENCHMARK_JSON {}",
             json!({"fixture":record,"oldMeterMs":old_meter_ms,"newMeterMs":new_meter_ms,"oldMomentumMs":old_momentum_ms,"newMomentumMs":new_momentum_ms,"oldRecentMs":old_recent_ms,"newRecentMs":new_recent_ms})
+        );
+    }
+
+    #[test]
+    #[ignore = "opt-in paired direct spell breakdown query benchmark; disposable database"]
+    fn direct_spell_breakdown_read_benchmark() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = Database::open(dir.path().join("raid.db")).unwrap();
+        database.migrate().unwrap();
+        let id = seed_raid(&database, 1200, 60000);
+        let db = database.connect().unwrap();
+        let previous = || {
+            let mut statement = db.prepare("SELECT COALESCE(e.attacker_name,f.character_name,'Unknown'),COUNT(*),SUM(e.damage)
+             FROM damage_events e INDEXED BY idx_damage_events_meter_direct_spell JOIN damage_encounters f ON f.id=e.encounter_id
+             WHERE e.encounter_id=?1 AND e.damage_type='spell' AND lower(substr(e.source_file,1,6))<>'dot://' AND lower(substr(e.source_file,1,7))<>'proc://'
+               AND e.id NOT IN (SELECT damage_event_id FROM proc_occurrences WHERE encounter_id=?1 AND damage_event_id IS NOT NULL)
+             GROUP BY TRIM(COALESCE(e.attacker_name,f.character_name,'Unknown')) COLLATE NOCASE").unwrap();
+            let rows = statement
+                .query_map([id], |row| {
+                    Ok(MeterDirectSpellTotal {
+                        attacker: row.get(0)?,
+                        count: row.get(1)?,
+                        damage: row.get(2)?,
+                    })
+                })
+                .unwrap();
+            rows.collect::<Result<Vec<_>, _>>().unwrap()
+        };
+        let mut before = Vec::new();
+        let mut after = Vec::new();
+        let mut hits = 0;
+        for index in 0..10 {
+            // Alternate order on the same connection/database to reduce
+            // cache-warming bias. This spell-heavy fixture is deliberately
+            // larger than expected for a single observed local caster.
+            let (old, new) = if index % 2 == 0 {
+                let t = Instant::now();
+                let old = previous();
+                before.push(t.elapsed().as_secs_f64() * 1000.0);
+                let t = Instant::now();
+                let new = load_direct_spells(&db, id).unwrap();
+                after.push(t.elapsed().as_secs_f64() * 1000.0);
+                (old, new)
+            } else {
+                let t = Instant::now();
+                let new = load_direct_spells(&db, id).unwrap();
+                after.push(t.elapsed().as_secs_f64() * 1000.0);
+                let t = Instant::now();
+                let old = previous();
+                before.push(t.elapsed().as_secs_f64() * 1000.0);
+                (old, new)
+            };
+            assert_eq!(
+                serde_json::to_value(old).unwrap(),
+                serde_json::to_value(&new.0).unwrap()
+            );
+            hits = new.1.iter().map(|row| row.count).sum::<u64>();
+            assert_eq!(hits, new.0.iter().map(|row| row.count).sum::<u64>());
+            assert_eq!(
+                new.1.iter().map(|row| row.damage).sum::<u64>(),
+                new.0.iter().map(|row| row.damage).sum::<u64>()
+            );
+        }
+        before.sort_by(f64::total_cmp);
+        after.sort_by(f64::total_cmp);
+        println!(
+            "DIRECT_SPELL_BREAKDOWN_BENCH {}",
+            json!({"directHits":hits,"priorMedianMs":before[5],"newMedianMs":after[5],"priorP95Ms":before[9],"newP95Ms":after[9]})
         );
     }
 }

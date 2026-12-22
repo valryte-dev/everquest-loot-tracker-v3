@@ -1,6 +1,6 @@
 import {describe,expect,it} from "vitest";
 import type {DamageEncounter,DamageEvent,DamageParticipant} from "../../shared/contracts";
-import {buildMeterTrend,buildRollingDpsTrend,damageComposition,formatCombatClock,participantCombatSeconds,playerSpellMetrics,rankIncomingTargets,rankMeterPlayers,rankMobsByPerformance,rankProccers,summarizeEncounterPlayerEffects,summarizePlayerEffects,summarizeSpellMetrics} from "./meterModel";
+import {buildMeterTrend,buildRollingDpsTrend,damageComposition,formatCombatClock,participantCombatSeconds,playerSpellMetrics,rankIncomingTargets,rankMeterPlayers,rankMobsByPerformance,rankProccers,summarizeDirectSpellBreakdown,summarizeEncounterPlayerEffects,summarizePlayerEffects,summarizeSpellMetrics} from "./meterModel";
 
 const player=(name:string,totalDamage:number):DamageParticipant=>({
  name,totalDamage,hitCount:2,firstDamageAt:"2026-09-05 10:00:00",lastDamageAt:"2026-09-05 10:00:10",
@@ -107,6 +107,7 @@ describe("damage meter model",()=>{
    {id:3,happenedAt:"2026-09-06 10:00:03",attacker:"Judoku",damageType:"spell",source:"dot",attack:"Dawncall",damage:125},
   ];
   expect(summarizePlayerEffects(encounter,events,"judoku")).toEqual({procCount:3,procDirectDamage:40,procDotDamage:750,spellCount:2,spellDirectDamage:300,spellDotDamage:125});
+  expect(summarizeDirectSpellBreakdown(events)).toEqual([{attacker:"Judoku",spellName:"non-melee",count:1,damage:300}]);
  });
  it("summarizes every raid fighter in one pass without mixing spell sources",()=>{
   const encounter={players:[player("Judoku",1000),player("Balbazak",800)],spellMetrics:[

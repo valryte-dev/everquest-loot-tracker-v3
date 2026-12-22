@@ -220,7 +220,10 @@ pub fn analyze(
     if combat_profile_count == 0 {
         warnings.push("The cached spell catalog contains no usable combat-damage profiles. Reload it on the System page before judging landing-message matches.".into());
     }
-    if applications.is_empty() && procs.is_empty() {
+    if applications.is_empty()
+        && procs.is_empty()
+        && !events.iter().any(|event| event.damage_type == "spell")
+    {
         warnings.push("No pasted line produced a DoT application or an attack-confirmed proc from a cached Cast on Other message.".into());
     }
     let unknown = applications

@@ -16,4 +16,12 @@ describe("proc and recognized spell stack",()=>{
   expect(html.indexOf("Top proccers")).toBeGreaterThan(-1);
   expect(html.indexOf("Recognized spell activity")).toBeGreaterThan(html.indexOf("Top proccers"));
  });
+ it("renders direct spell totals between the proc and activity panels",()=>{
+  const html=renderToStaticMarkup(<DamageProcSpellStack row={row} directSpells={[{attacker:"Tester",spellName:"Calefaction",count:2,damage:563},{attacker:"Tester",spellName:"Call of Flame",count:1,damage:206}]}/>);
+  expect(html.indexOf("Top direct spells")).toBeGreaterThan(html.indexOf("Top proccers"));
+  expect(html.indexOf("Recognized spell activity")).toBeGreaterThan(html.indexOf("Top direct spells"));
+  expect(html).toContain("Calefaction");
+  expect(html).toContain("Call of Flame");
+  expect(html).toContain("769 DMG");
+ });
 });

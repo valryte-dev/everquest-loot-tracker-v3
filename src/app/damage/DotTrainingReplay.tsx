@@ -5,6 +5,7 @@ import {buildTrainingReplayFrames,createTrainingReplayTimeline,replayCursorAt} f
 import {describeTrainingEventSource} from "./damageSources";
 import {calculateProcDps,DamageFighterBars,type DamageFighterBarRow} from "./DamageFighterBars";
 import {DamageIncomingBars,IncomingDamageTotal} from "./DamageIncomingBars";
+import {DamageDirectSpellBars} from "./DamageDirectSpellBars";
 
 const number=(value:number)=>Math.round(value).toLocaleString();
 
@@ -64,5 +65,5 @@ function ReplayFight({frame,character}:{frame:Frame;character:string}){
  });
  const incomingTargets=rankIncomingTargets(frame.incomingTargets);
  const incomingTotal=incomingTargets.reduce((sum,target)=>sum+target.totalDamage,0);
- return <article className="dot-replay-fight"><header><div><span>Replaying</span><h3>{frame.mobName}</h3></div><div><strong>{number(frame.totalDamage)}</strong><small>damage / {formatCombatClock(frame.elapsedSeconds)}</small></div></header><div className="meter-comparison-grid"><section className="meter-ranking-panel outgoing"><header><div><span>Outgoing</span><strong>Damage dealt</strong></div><b>{number(frame.totalDamage)}</b></header><DamageFighterBars fighters={fighters}/></section><section className="meter-ranking-panel incoming"><header><div><span>Incoming</span><strong>Damage taken</strong></div><IncomingDamageTotal totalDamage={incomingTotal} durationSeconds={frame.elapsedSeconds}/></header><DamageIncomingBars targets={incomingTargets} activeCharacter={character}/></section></div></article>;
+ return <article className="dot-replay-fight"><header><div><span>Replaying</span><h3>{frame.mobName}</h3></div><div><strong>{number(frame.totalDamage)}</strong><small>damage / {formatCombatClock(frame.elapsedSeconds)}</small></div></header><div className="meter-comparison-grid"><section className="meter-ranking-panel outgoing"><header><div><span>Outgoing</span><strong>Damage dealt</strong></div><b>{number(frame.totalDamage)}</b></header><DamageFighterBars fighters={fighters}/></section><section className="meter-ranking-panel incoming"><header><div><span>Incoming</span><strong>Damage taken</strong></div><IncomingDamageTotal totalDamage={incomingTotal} durationSeconds={frame.elapsedSeconds}/></header><DamageIncomingBars targets={incomingTargets} activeCharacter={character}/></section></div><DamageDirectSpellBars spells={frame.directSpellBreakdown}/></article>;
 }

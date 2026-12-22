@@ -205,6 +205,218 @@ fn fixture_tracker(directory: &std::path::Path) -> DotTracker {
 }
 
 #[test]
+fn ranger_direct_casts_match_logged_damage_before_landing_and_resist() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = open_fixture_database(&directory.path().join("loot.db"), false);
+    let spell_path = directory.path().join("spells.db");
+    let catalog = SpellCatalog::open(&spell_path).unwrap();
+    Connection::open(&spell_path).unwrap().execute_batch(
+        "INSERT INTO spell_info(spell_name,wiki_url,cast_on_other,damage_kind,direct_damage,casting_time,fetched_at) VALUES
+         ('Call of Flame','fixture','Someone ''s skin ignites.','direct',206,'2.00','fixture'),
+         ('Calefaction','fixture','Someone blisters and burns.','direct',450,'2.50','fixture');"
+    ).unwrap();
+    let log = directory.path().join("eqlog_Keldros_P1999Green.txt");
+    fs::write(&log, []).unwrap();
+    let mut tracker = DotTracker::new(catalog);
+    let model = crate::application::live_combat_model::LiveCombatModel::new(true);
+    let mut offsets = HashMap::from([(log.clone(), 0)]);
+    let mut mobs = HashMap::new();
+    let mut writer = OpenOptions::new().append(true).open(&log).unwrap();
+    let observer = database.connect().unwrap();
+    // Actual consecutive log messages supplied by the ranger. Feed one line
+    // per live transaction so damage and landing can cross a commit boundary.
+    let fixture = "[Tue Dec 22 00:16:31 2026] You begin casting Call of Flame.\n\
+[Tue Dec 22 00:16:33 2026] Guard Wisnyw says, 'Time to die, Keldros.'\n\
+[Tue Dec 22 00:16:33 2026] Guard Wisnyw says, 'Half Elfs have no place in our realm.'\n\
+[Tue Dec 22 00:16:33 2026] Guard Meadom says, 'Time to die, Keldros.'\n\
+[Tue Dec 22 00:16:33 2026] Guard Meadom says, 'Half Elfs like you are better left dead than alive.'\n\
+[Tue Dec 22 00:16:33 2026] Guard Wisnyw was hit by non-melee for 206 points of damage.\n\
+[Tue Dec 22 00:16:33 2026] Guard Wisnyw's skin ignites.\n\
+[Tue Dec 22 00:16:36 2026] You begin casting Calefaction.\n\
+[Tue Dec 22 00:16:36 2026] You haven't recovered yet...\n\
+[Tue Dec 22 00:16:37 2026] You haven't recovered yet...\n\
+[Tue Dec 22 00:16:37 2026] You haven't recovered yet...\n\
+[Tue Dec 22 00:16:37 2026] You haven't recovered yet...\n\
+[Tue Dec 22 00:16:38 2026] Guard Wisnyw tries to slash YOU, but YOU parry!\n\
+[Tue Dec 22 00:16:38 2026] Guard Meadom was tormented.\n\
+[Tue Dec 22 00:16:38 2026] Guard Meadom was hit by non-melee for 8 points of damage.\n\
+[Tue Dec 22 00:16:38 2026] Guard Meadom slashes YOU for 17 points of damage.\n\
+[Tue Dec 22 00:16:38 2026] Guard Meadom tries to slash YOU, but misses!\n\
+[Tue Dec 22 00:16:39 2026] You regain your concentration and continue your casting.\n\
+[Tue Dec 22 00:16:39 2026] Guard Wisnyw was hit by non-melee for 450 points of damage.\n\
+[Tue Dec 22 00:16:39 2026] Guard Wisnyw blisters and burns.";
+    let mut append = |line: &str| {
+        writeln!(writer, "{line}").unwrap();
+        writer.flush().unwrap();
+        process_log_internal(&database, &log, &mut offsets, &mut mobs, Some(&mut tracker)).unwrap();
+    };
+    for (index, line) in fixture.lines().enumerate() {
+        append(line);
+        if index == 5 {
+            assert_eq!(scalar(&observer, "SELECT COUNT(*) FROM damage_events"), 0);
+        }
+        if index == 6 {
+            assert_eq!(
+                scalar(&observer, "SELECT SUM(damage) FROM damage_events"),
+                206
+            );
+        }
+    }
+    let rows = |sql: &str| {
+        observer
+            .prepare(sql)
+            .unwrap()
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    assert_eq!(
+        rows("SELECT attack_kind,damage FROM damage_events ORDER BY source_offset"),
+        vec![("Call of Flame".into(), 206), ("Calefaction".into(), 450)]
+    );
+    let id = scalar(
+        &observer,
+        "SELECT id FROM damage_encounters WHERE mob_name='Guard Wisnyw'",
+    );
+    assert_eq!(
+        scalar(&observer, "SELECT SUM(spell_damage) FROM damage_encounters"),
+        656
+    );
+    assert_eq!(
+        scalar(&observer, "SELECT COUNT(*) FROM proc_occurrences"),
+        0
+    );
+    assert_eq!(
+        scalar(
+            &observer,
+            "SELECT SUM(damage) FROM damage_events WHERE attack_kind='Call of Flame'"
+        ),
+        206
+    );
+    assert_eq!(
+        scalar(
+            &observer,
+            "SELECT max_hit FROM damage_attack_type_summaries WHERE attack_kind='Call of Flame'"
+        ),
+        206
+    );
+    use crate::application::damage_meter;
+    let meter = serde_json::to_value(
+        damage_meter::load_with_model(&database, id, vec!["Keldros".into()], &model).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(meter["directSpells"][0]["damage"], 656);
+    assert_eq!(meter["directSpells"][0]["count"], 2);
+    assert_eq!(
+        meter["directSpellBreakdown"],
+        json!([
+            {"attacker":"Keldros","spellName":"Calefaction","count":1,"damage":450},
+            {"attacker":"Keldros","spellName":"Call of Flame","count":1,"damage":206}
+        ])
+    );
+    assert_eq!(
+        meter["cumulative"].as_array().unwrap().last().unwrap()["totals"]["Keldros"],
+        656
+    );
+    // Partial resist: use actual logged amount, not the catalog's 450.
+    for line in [
+        "[Tue Dec 22 00:16:52 2026] You begin casting Calefaction.",
+        "[Tue Dec 22 00:16:55 2026] Guard Wisnyw was hit by non-melee for 113 points of damage.",
+        "[Tue Dec 22 00:16:55 2026] Guard Wisnyw blisters and burns.",
+        // Full resist and interruption must not infer damage.
+        "[Tue Dec 22 00:17:12 2026] You begin casting Call of Flame.",
+        "[Tue Dec 22 00:17:14 2026] Guard Wisnyw resisted your Call of Flame spell.",
+        // An unrelated landing following a resist is not a local cast.
+        "[Tue Dec 22 00:17:14 2026] Guard Wisnyw was hit by non-melee for 206 points of damage.",
+        "[Tue Dec 22 00:17:14 2026] Guard Wisnyw's skin ignites.",
+        "[Tue Dec 22 00:17:15 2026] Guard Wisnyw says, 'Time to die!'",
+        "[Tue Dec 22 00:17:20 2026] You begin casting Calefaction.",
+        "[Tue Dec 22 00:17:21 2026] Your spell is interrupted.",
+        // A recognized landing without a damage line also gives zero DD.
+        "[Tue Dec 22 00:17:28 2026] You begin casting Call of Flame.",
+        "[Tue Dec 22 00:17:30 2026] Guard Wisnyw's skin ignites.",
+        // Preserve the previously supported landing-then-damage ordering.
+        "[Tue Dec 22 00:17:40 2026] You begin casting Call of Flame.",
+        "[Tue Dec 22 00:17:42 2026] Guard Wisnyw's skin ignites.",
+        "[Tue Dec 22 00:17:42 2026] Guard Wisnyw was hit by non-melee for 206 points of damage.",
+        // A skipped malformed record is not consecutive source evidence.
+        "[Tue Dec 22 00:18:00 2026] You begin casting Call of Flame.",
+        "[Tue Dec 22 00:18:02 2026] Guard Wisnyw was hit by non-melee for 206 points of damage.",
+        "malformed interleaving",
+        "[Tue Dec 22 00:18:02 2026] Guard Wisnyw's skin ignites.",
+    ] {
+        append(line);
+    }
+    assert_eq!(
+        rows("SELECT attack_kind,damage FROM damage_events ORDER BY source_offset"),
+        vec![
+            ("Call of Flame".into(), 206),
+            ("Calefaction".into(), 450),
+            ("Calefaction".into(), 113),
+            ("Call of Flame".into(), 206)
+        ]
+    );
+    assert_eq!(
+        scalar(&observer, "SELECT SUM(spell_damage) FROM damage_encounters"),
+        975
+    );
+    assert_eq!(
+        scalar(&observer, "SELECT COUNT(*) FROM proc_occurrences"),
+        0
+    );
+    assert_eq!(scalar(&observer,"SELECT COUNT(*) FROM damage_events WHERE source_file LIKE 'proc://%' OR source_file LIKE 'dot://%'"),0);
+    let cached = serde_json::to_value(
+        damage_meter::load_with_model(&database, id, vec!["Keldros".into()], &model).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        cached,
+        serde_json::to_value(damage_meter::load(&database, id, vec!["Keldros".into()]).unwrap())
+            .unwrap()
+    );
+    assert_eq!(cached["directSpells"][0]["damage"], 975);
+    assert_eq!(cached["directSpells"][0]["count"], 4);
+    assert_eq!(
+        cached["directSpellBreakdown"],
+        json!([
+            {"attacker":"Keldros","spellName":"Calefaction","count":2,"damage":563},
+            {"attacker":"Keldros","spellName":"Call of Flame","count":2,"damage":412}
+        ])
+    );
+    let dedicated =
+        serde_json::to_value(damage_meter::load_direct_spell_snapshot(&database, id).unwrap())
+            .unwrap();
+    assert_eq!(dedicated["directSpells"], cached["directSpells"]);
+    assert_eq!(
+        dedicated["directSpellBreakdown"],
+        cached["directSpellBreakdown"]
+    );
+    let charts_only = serde_json::to_value(
+        damage_meter::load_charts(&database, id, vec!["Keldros".into()], Some(&model)).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(charts_only["cumulative"], cached["cumulative"]);
+    assert_eq!(charts_only["timeline"], cached["timeline"]);
+    assert!(charts_only["directSpellBreakdown"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    // The original byte offset and log text, not a synthetic proc entry,
+    // must remain available for inspecting or replaying the fight.
+    let raw: String = observer
+        .query_row(
+            "SELECT raw_line FROM damage_events WHERE damage=206 ORDER BY source_offset LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(raw, fixture.lines().nth(5).unwrap());
+}
+
+#[test]
 fn live_model_matches_each_committed_proc_and_dot_step_and_restart() {
     let directory = tempfile::tempdir().unwrap();
     let database = open_fixture_database(&directory.path().join("loot.db"), false);
@@ -635,6 +847,7 @@ fn failed_live_transaction_retries_pending_proc_and_ticks_exactly_once() {
         375
     );
     assert!(meter["directSpells"].as_array().unwrap().is_empty());
+    assert!(meter["directSpellBreakdown"].as_array().unwrap().is_empty());
     writer_append_direct_spell(&log);
     process_log_internal(&database, &log, &mut offsets, &mut mobs, Some(&mut tracker)).unwrap();
     let newest = scalar(&db, "SELECT MAX(id) FROM damage_encounters");
@@ -644,6 +857,8 @@ fn failed_live_transaction_retries_pending_proc_and_ticks_exactly_once() {
     .unwrap();
     assert_eq!(explicit["directSpells"][0]["count"], 1);
     assert_eq!(explicit["directSpells"][0]["damage"], 50);
+    assert_eq!(explicit["directSpellBreakdown"][0]["damage"], 50);
+    assert_eq!(explicit["directSpellBreakdown"][0]["count"], 1);
 }
 
 #[cfg(test)]
@@ -717,6 +932,9 @@ fn run_raid_live_burst(canonical: bool) {
     let independent_charts =
         std::env::var("ELT_BENCH_RAID_INDEPENDENT_CHARTS").as_deref() == Ok("1");
     let fast_charts = std::env::var("ELT_BENCH_RAID_FAST_CHARTS").as_deref() == Ok("1");
+    // The visible meter now keeps direct spell reads on their own evidence
+    // cadence. This all-melee fixture should not request that projection.
+    let chart_only_meter = std::env::var("ELT_BENCH_METER_INCLUDE_SPELLS").as_deref() != Ok("1");
     let competing_history = std::env::var("ELT_BENCH_RAID_BACKFILL").as_deref() == Ok("1");
     let mut read_modes = if std::env::var("ELT_BENCH_RAID_CHART_ONLY").as_deref() == Ok("1") {
         vec![(true, false)]
@@ -875,7 +1093,8 @@ fn run_raid_live_burst(canonical: bool) {
                                 if kind == 0 {
                                     let t = Instant::now();
                                     let meter_snapshot = serde_json::to_value(
-                                        if model.enabled(){crate::application::damage_meter::load_with_model(database,id,names.clone(),model)}
+                                        if chart_only_meter{crate::application::damage_meter::load_charts(database,id,names.clone(),model.enabled().then_some(model))}
+                                        else if model.enabled(){crate::application::damage_meter::load_with_model(database,id,names.clone(),model)}
                                         else{crate::application::damage_meter::load(database,id,names.clone())}.unwrap()
                                     )
                                     .unwrap();
@@ -1177,6 +1396,7 @@ fn run_raid_live_burst(canonical: bool) {
         run["competingHistorySeconds"] = json!(history_seconds);
         run["liveCombatModel"] = json!(live_model.enabled());
         run["fastCharts"] = json!(fast_charts);
+        run["chartOnlyMeter"] = json!(chart_only_meter);
         run["liveCombatModelStats"] = json!(live_model.stats());
         println!("RAID_LIVE_BURST_PROGRESS {run}");
         runs.push(run);
@@ -2031,7 +2251,15 @@ fn proposed_generation_key_separates_reused_offsets_and_preserved_ranges() {
         }
         if let Some(envelope) = envelope {
             tracker
-                .process_envelope(&tx, &proposed, offset, envelope, "Tester", event.as_ref())
+                .process_envelope(
+                    &tx,
+                    &proposed,
+                    offset,
+                    envelope,
+                    line,
+                    "Tester",
+                    event.as_ref(),
+                )
                 .unwrap();
         }
         offset += raw.len() as i64;

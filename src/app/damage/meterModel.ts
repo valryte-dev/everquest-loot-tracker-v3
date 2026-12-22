@@ -1,4 +1,4 @@
-import type {DamageEncounter,DamageEvent,DamageParticipant,DamageSpellMetric,DamageTarget,MeterDamageBucket,MeterDirectSpellTotal,MeterSecondDamageBucket,MeterTrendPoint} from "../../shared/contracts";
+import type {DamageEncounter,DamageEvent,DamageParticipant,DamageSpellMetric,DamageTarget,MeterDamageBucket,MeterDirectSpellBreakdown,MeterDirectSpellTotal,MeterSecondDamageBucket,MeterTrendPoint} from "../../shared/contracts";
 
 const stamp=(value:string)=>Date.parse(value.includes("T")?value:value.replace(" ","T"));
 
@@ -117,6 +117,19 @@ export function summarizePlayerEffects(encounter:DamageEncounter,events:DamageEv
   spellDirectDamage:explicitDirect.reduce((total,event)=>total+event.damage,0),
   spellDotDamage,
  };
+}
+
+export function summarizeDirectSpellBreakdown(events:(Pick<DamageEvent,"attacker"|"attack"|"damage"|"source">&{damageType:string})[]):MeterDirectSpellBreakdown[]{
+ const groups=new Map<string,MeterDirectSpellBreakdown>();
+ for(const event of events){
+  if(event.damageType!=="spell"||event.source==="proc"||event.source==="dot")continue;
+  const key=JSON.stringify([event.attacker.trim().toLowerCase(),event.attack.toLowerCase()]);
+  const row=groups.get(key)||{attacker:event.attacker,spellName:event.attack,count:0,damage:0};
+  row.count++;
+  row.damage+=event.damage;
+  groups.set(key,row);
+ }
+ return [...groups.values()];
 }
 
 export function summarizeEncounterPlayerEffects(encounter:DamageEncounter,events:DamageEvent[]):Map<string,PlayerEffectTotals>{

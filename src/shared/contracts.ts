@@ -79,7 +79,9 @@ export interface MomentumDamageBucket {happenedAt:string;groupDamage:number;pers
 export interface MeterSecondDamageBucket {second:number;attacker:string;damage:number}
 export interface MeterTrendPoint {second:number;totals:Record<string,number>}
 export interface MeterDirectSpellTotal {attacker:string;count:number;damage:number}
-export interface DamageMeterSnapshot {timeline:MeterSecondDamageBucket[];cumulative:MeterTrendPoint[];directSpells:MeterDirectSpellTotal[]}
+export interface MeterDirectSpellBreakdown {attacker:string;spellName:string;count:number;damage:number}
+export interface DirectSpellSnapshot {directSpells:MeterDirectSpellTotal[];directSpellBreakdown:MeterDirectSpellBreakdown[]}
+export interface DamageMeterSnapshot extends DirectSpellSnapshot {timeline:MeterSecondDamageBucket[];cumulative:MeterTrendPoint[]}
 export interface DamageAttackTypeMetric { attack:string; damageType:"melee"|"spell"; totalDamage:number; hitCount:number; maxHit:number }
 export interface IncomingDamageEvent { id:number; happenedAt:string; attacker:string; target:string; attack:string; damage:number }
 export interface DamageEncounterDetail extends DamageEncounter { events:DamageEvent[]; incomingEvents:IncomingDamageEvent[] }
